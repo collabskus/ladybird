@@ -105,7 +105,6 @@
 #include <LibWeb/DOM/DocumentType.h>
 #include <LibWeb/DOM/EditingHostManager.h>
 #include <LibWeb/DOM/Element.h>
-#include <LibWeb/DOM/ElementByIdMap.h>
 #include <LibWeb/DOM/ElementFactory.h>
 #include <LibWeb/DOM/Event.h>
 #include <LibWeb/DOM/EventDispatcher.h>
@@ -481,55 +480,6 @@ static CSS::ComputedValuesFFI::FfiUtf16View ffi_utf16_view(Utf16View view)
     };
 }
 
-void Document::register_valid_html_collection_cache(HTMLCollectionAttributeInvalidationType type) const
-{
-    VERIFY(type != HTMLCollectionAttributeInvalidationType::Count);
-    auto index = to_underlying(type);
-    ++m_html_collection_attribute_invalidation_type_counts[index];
-    m_html_collection_attribute_invalidation_types |= HTMLCollectionCacheRegistration::attribute_invalidation_type_mask(type);
-}
-
-void Document::unregister_valid_html_collection_cache(HTMLCollectionAttributeInvalidationType type) const
-{
-    VERIFY(type != HTMLCollectionAttributeInvalidationType::Count);
-    auto index = to_underlying(type);
-    VERIFY(m_html_collection_attribute_invalidation_type_counts[index] > 0);
-    if (--m_html_collection_attribute_invalidation_type_counts[index] == 0)
-        m_html_collection_attribute_invalidation_types &= ~HTMLCollectionCacheRegistration::attribute_invalidation_type_mask(type);
-}
-
-Document::HTMLCollectionAttributeInvalidationTypes Document::html_collection_attribute_invalidation_types_for_attribute(Utf16FlyString const& local_name, Optional<Utf16FlyString> const& namespace_) const
-{
-    constexpr auto none = HTMLCollectionCacheRegistration::attribute_invalidation_type_mask(HTMLCollectionAttributeInvalidationType::None);
-    constexpr auto class_ = HTMLCollectionCacheRegistration::attribute_invalidation_type_mask(HTMLCollectionAttributeInvalidationType::Class);
-    constexpr auto name = HTMLCollectionCacheRegistration::attribute_invalidation_type_mask(HTMLCollectionAttributeInvalidationType::Name);
-    constexpr auto id_or_name = HTMLCollectionCacheRegistration::attribute_invalidation_type_mask(HTMLCollectionAttributeInvalidationType::IdOrName);
-    constexpr auto href = HTMLCollectionCacheRegistration::attribute_invalidation_type_mask(HTMLCollectionAttributeInvalidationType::Href);
-    constexpr auto form_controls = HTMLCollectionCacheRegistration::attribute_invalidation_type_mask(HTMLCollectionAttributeInvalidationType::FormControls);
-
-    auto registered_types = m_html_collection_attribute_invalidation_types;
-    auto attribute_sensitive_types = registered_types & ~none;
-    if (attribute_sensitive_types == 0)
-        return 0;
-
-    HTMLCollectionAttributeInvalidationTypes types = 0;
-    if (!namespace_.has_value()) {
-        if ((attribute_sensitive_types & class_) && local_name == HTML::AttributeNames::class_)
-            types |= class_;
-        if ((attribute_sensitive_types & name) && local_name == HTML::AttributeNames::name)
-            types |= name;
-        if ((attribute_sensitive_types & id_or_name) && local_name.is_one_of(HTML::AttributeNames::id, HTML::AttributeNames::name))
-            types |= id_or_name;
-        if ((attribute_sensitive_types & href) && local_name == HTML::AttributeNames::href)
-            types |= href;
-        if ((attribute_sensitive_types & form_controls) && local_name == HTML::AttributeNames::type)
-            types |= form_controls;
-    }
-    return types;
-}
-
-GC_DEFINE_ALLOCATOR(Document);
-
 // https://html.spec.whatwg.org/multipage/document-lifecycle.html#initialise-the-document-object
 WebIDL::ExceptionOr<GC::Ref<Document>> Document::create_and_initialize(Type type, Utf16FlyString content_type, HTML::NavigationParams const& navigation_params)
 {
@@ -664,7 +614,7 @@ WebIDL::ExceptionOr<GC::Ref<Document>> Document::create_and_initialize(Type type
     //    custom element registry: A new CustomElementRegistry object.
     auto document = HTML::HTMLDocument::create(browsing_context->page(), *window);
     document->set_window(*window);
-    document->m_type = type;
+    document->set_document_type(type);
     document->m_content_type = move(content_type);
     document->set_origin(navigation_params.origin);
     document->set_browsing_context(browsing_context);
@@ -904,7 +854,7 @@ bool Document::browsing_context_group_has_multiple_contexts() const
 
 GC::Ref<Document> Document::create(Page& page, GC::Ref<EventTarget> relevant_global_event_target, URL::URL const& url)
 {
-    auto document = GC::Heap::the().allocate<Document>(page, relevant_global_event_target, url);
+    auto document = allocate_document<Document>(page, relevant_global_event_target, url);
     document->initialize_document();
     return document;
 }
@@ -919,13 +869,14 @@ GC::Ref<Document> Document::create_for_constructor(JS::Object& relevant_global_o
 
 GC::Ref<Document> Document::create_for_fragment_parsing(Page& page, GC::Ref<EventTarget> relevant_global_event_target)
 {
-    auto document = GC::Heap::the().allocate<Document>(page, relevant_global_event_target, URL::about_blank(), TemporaryDocumentForFragmentParsing::Yes);
+    auto document = allocate_document<Document>(page, relevant_global_event_target, URL::about_blank(), TemporaryDocumentForFragmentParsing::Yes);
     document->initialize_document();
     return document;
 }
 
-Document::Document(Page& page, GC::Ref<EventTarget> relevant_global_event_target, URL::URL const& url, TemporaryDocumentForFragmentParsing temporary_document_for_fragment_parsing)
-    : ParentNode(*this, NodeType::DOCUMENT_NODE)
+// NB: libweb_rust made the prefix of the document, which is connected, and is its own node document.
+Document::Document(RustMadePrefix prefix, Page& page, GC::Ref<EventTarget> relevant_global_event_target, URL::URL const& url, TemporaryDocumentForFragmentParsing temporary_document_for_fragment_parsing)
+    : ParentNode(prefix)
     , m_page(page)
     , m_font_computer(GC::Heap::the().allocate<CSS::FontComputer>(*this))
     , m_url(url)
@@ -944,7 +895,21 @@ Document::Document(Page& page, GC::Ref<EventTarget> relevant_global_event_target
     m_is_decoded_svg = m_page->client().is_svg_page_client();
 
     HTML::main_thread_event_loop().register_document({}, *this);
+
+    // NB: libweb_rust reads a document as the DocumentPrefix it starts with.
+    static_assert(offsetof(Document, m_document_core) == offsetof(RustFFI::DocumentPrefix, core));
+    static_assert(offsetof(Document, m_page) == sizeof(RustFFI::DocumentPrefix));
+
+    // NB: The fields libweb_rust reads start after all of the base class, where every C++ ABI places them, and not in
+    //     its tail padding, where only the Itanium ABI could.
+    static_assert(offsetof(Document, m_document_core) >= sizeof(ParentNode));
+    static_assert(alignof(Document) == alignof(RustFFI::DocumentObject));
+    RustFFI::rust_dom_start_tree_versions_of_document(this);
+    update_has_mutation_listener();
 }
+
+// NB: The collection state DocumentCore took in grows a document no more than the counts of valid collection caches it
+//     replaces did.
 
 Document::~Document()
 {
@@ -1125,10 +1090,11 @@ void Document::visit_edges(Cell::Visitor& visitor)
     m_style_scope.visit_edges(visitor);
     m_paint_timing_state.visit_edges(visitor);
     m_commit_messages->visit_edges(visitor);
+    m_live_ranges.visit_edges(visitor);
+    m_node_iterators.visit_edges(visitor);
     for (auto const& import : m_pending_css_import_rules)
         import->visit_edges(visitor);
     visitor.visit(m_page);
-    visitor.visit(m_window);
     visitor.visit(m_relevant_global_event_target);
     visitor.visit(m_style_sheets);
     visitor.visit(m_hovered_node);
@@ -1185,7 +1151,6 @@ void Document::visit_edges(Cell::Visitor& visitor)
     visitor.visit(m_scripts_to_execute_when_parsing_has_finished);
     visitor.visit(m_scripts_to_execute_in_order_as_soon_as_possible);
     visitor.visit(m_scripts_to_execute_as_soon_as_possible);
-    visitor.visit(m_node_iterators);
     for (auto& pending_scroll_event : m_pending_scroll_events)
         visitor.visit(pending_scroll_event.event_target);
     // A MediaQueryList with change listeners must outlive its last script reference to receive change events.
@@ -1521,14 +1486,17 @@ Editing::SpellCheckController& Document::spell_check_controller()
 
 Translation::DocumentTranslator& Document::document_translator()
 {
-    if (!m_document_translator)
+    if (!m_document_translator) {
         m_document_translator = make<Translation::DocumentTranslator>(*this);
+        update_has_mutation_listener();
+    }
     return *m_document_translator;
 }
 
 void Document::forget_document_translator()
 {
     m_document_translator = nullptr;
+    update_has_mutation_listener();
 }
 
 Editing::WritingSuggestionController& Document::writing_suggestion_controller()
@@ -1606,7 +1574,7 @@ WebIDL::ExceptionOr<void> Document::run_the_document_write_steps(Utf16View text,
         string.append_ascii('\n');
 
     // 6. If document is an XML document, then throw an "InvalidStateError" DOMException.
-    if (m_type == Type::XML)
+    if (is_xml_document())
         return WebIDL::InvalidStateError::create("write() called on XML document."_utf16);
 
     // 7. If document's throw-on-dynamic-markup-insertion counter is greater than 0, then throw an "InvalidStateError" DOMException.
@@ -1657,7 +1625,7 @@ WebIDL::ExceptionOr<void> Document::run_the_document_write_steps(Utf16View text,
 WebIDL::ExceptionOr<Document*> Document::open(Optional<Utf16String> const&, Optional<Utf16String> const&)
 {
     // 1. If document is an XML document, then throw an "InvalidStateError" DOMException.
-    if (m_type == Type::XML)
+    if (is_xml_document())
         return WebIDL::InvalidStateError::create("open() called on XML document."_utf16);
 
     // 2. If document's throw-on-dynamic-markup-insertion counter is greater than 0, then throw an "InvalidStateError" DOMException.
@@ -1816,7 +1784,7 @@ WebIDL::ExceptionOr<GC::Ptr<HTML::WindowProxy>> Document::open(Utf16View url, Ut
 WebIDL::ExceptionOr<void> Document::close()
 {
     // 1. If document is an XML document, then throw an "InvalidStateError" DOMException exception.
-    if (m_type == Type::XML)
+    if (is_xml_document())
         return WebIDL::InvalidStateError::create("close() called on XML document."_utf16);
 
     // 2. If document's throw-on-dynamic-markup-insertion counter is greater than 0, then throw an "InvalidStateError" DOMException.
@@ -1994,22 +1962,31 @@ void Document::set_dir(Utf16View dir)
 void Document::add_mutation_observer_types(MutationObserverOptions const& options)
 {
     if (options.child_list)
-        m_mutation_observer_types |= to_underlying(MutationObserverType::ChildList);
+        m_document_core.flags |= RustFFI::DOCUMENT_OBSERVES_CHILD_LIST;
     if (options.attributes.value_or(false))
-        m_mutation_observer_types |= to_underlying(MutationObserverType::Attributes);
+        m_document_core.flags |= RustFFI::DOCUMENT_OBSERVES_ATTRIBUTES;
     if (options.character_data.value_or(false))
-        m_mutation_observer_types |= to_underlying(MutationObserverType::CharacterData);
+        m_document_core.flags |= RustFFI::DOCUMENT_OBSERVES_CHARACTER_DATA;
 }
 
 bool Document::has_mutation_observers_of_type(Utf16FlyString const& type) const
 {
     if (type == MutationType::childList)
-        return m_mutation_observer_types & to_underlying(MutationObserverType::ChildList);
+        return m_document_core.flags & RustFFI::DOCUMENT_OBSERVES_CHILD_LIST;
     if (type == MutationType::attributes)
-        return m_mutation_observer_types & to_underlying(MutationObserverType::Attributes);
+        return m_document_core.flags & RustFFI::DOCUMENT_OBSERVES_ATTRIBUTES;
     if (type == MutationType::characterData)
-        return m_mutation_observer_types & to_underlying(MutationObserverType::CharacterData);
+        return m_document_core.flags & RustFFI::DOCUMENT_OBSERVES_CHARACTER_DATA;
     return true;
+}
+
+void Document::update_has_mutation_listener()
+{
+    auto& page = this->page();
+    if (page.accessibility_interested() || page.listen_for_dom_mutations() || m_document_translator)
+        m_document_core.flags |= RustFFI::DOCUMENT_HAS_MUTATION_LISTENER;
+    else
+        m_document_core.flags &= ~RustFFI::DOCUMENT_HAS_MUTATION_LISTENER;
 }
 
 // https://html.spec.whatwg.org/multipage/dom.html#the-body-element-2
@@ -2627,7 +2604,7 @@ void Document::after_layout_commit(Layout::BegunRead const& read, LayoutTreeChan
 
     schedule_scroll_container_resnap();
 
-    m_document->set_needs_repaint();
+    document().set_needs_repaint();
 }
 
 bool Document::is_clean_for_layout_geometry_read(Layout::BegunRead const& read) const
@@ -4203,130 +4180,133 @@ WebIDL::ExceptionOr<GC::Ref<Node>> Document::import_node(GC::Ref<Node> node, Var
 // https://dom.spec.whatwg.org/#concept-node-adopt
 void Document::adopt_node_steps(Node& node)
 {
-    // 1. Let oldDocument be node’s node document.
-    auto& old_document = node.document();
+    // NB: libweb_rust runs the algorithm, see Rust/src/dom/adopt.rs, and calls adopt_node_from_other_document() for
+    //     step 3.
+    RustFFI::rust_dom_adopt(&node, this);
+}
 
-    // 2. If node’s parent is non-null, then remove node.
-    if (node.parent())
-        node.remove();
-
+// https://dom.spec.whatwg.org/#concept-node-adopt
+void Document::adopt_node_from_other_document(Node& node, Document& old_document)
+{
     // 3. If document is not oldDocument, then:
-    if (&old_document != this) {
-        // NB: A node brings its blocking wheel listeners and the state it inherited from them with it, and this
-        //     document was never told that either exists. The old document's answer covers both, and both only ever
-        //     make the answer more conservative.
-        if (old_document.may_have_blocking_wheel_event_listener())
-            set_may_have_blocking_wheel_event_listener();
+    VERIFY(&old_document != this);
 
-        GC::RootVector<GC::Ref<ShadowRoot>> shadow_roots_with_adopted_sheets;
+    // NB: A node brings its blocking wheel listeners and the state it inherited from them with it, and this
+    //     document was never told that either exists. The old document's answer covers both, and both only ever
+    //     make the answer more conservative.
+    if (old_document.may_have_blocking_wheel_event_listener())
+        set_may_have_blocking_wheel_event_listener();
 
-        // A sheet adopted into a shadow root travels with it, and its identity in the style engine
-        // belongs to the document it is leaving. Give it up here, while that document is still the
-        // one the sheet answers to, and take a new one below.
-        node.for_each_shadow_including_inclusive_descendant([&](DOM::Node& inclusive_descendant) {
-            if (auto* shadow_root = as_if<ShadowRoot>(inclusive_descendant)) {
-                shadow_roots_with_adopted_sheets.append(*shadow_root);
-                for_each_adopted_style_sheet(AdoptedStyleSheetsAccess::adopted_style_sheets(*shadow_root), [&](CSS::StyleSheetState& sheet) {
-                    CSS::record_stylesheet_detached(sheet, *shadow_root);
-                });
-            }
-            return TraversalDecision::Continue;
-        });
+    GC::RootVector<GC::Ref<ShadowRoot>> shadow_roots_with_adopted_sheets;
 
-        // 1. For each inclusiveDescendant in node’s shadow-including inclusive descendants:
-        node.for_each_shadow_including_inclusive_descendant([&](DOM::Node& inclusive_descendant) {
-            // 1. Set inclusiveDescendant’s node document to document.
-            inclusive_descendant.set_document(Badge<Document> {}, *this);
-
-            if (auto const* registered_observers = inclusive_descendant.registered_observer_list()) {
-                for (auto const& registered_observer : *registered_observers)
-                    add_mutation_observer_types(registered_observer->options());
-            }
-
-            // 2. If inclusiveDescendant is a shadow root and if any of the following are true:
-            //    - inclusiveDescendant’s custom element registry is null and inclusiveDescendant’s keep custom element
-            //      registry null is false; or
-            //    - inclusiveDescendant’s custom element registry is a global custom element registry,
-            //    then set inclusiveDescendant’s custom element registry to document’s effective global custom element
-            //    registry.
-            if (auto* shadow_root = as_if<ShadowRoot>(inclusive_descendant); shadow_root
-                && ((shadow_root->custom_element_registry() == nullptr && !shadow_root->keep_custom_element_registry_null())
-                    || HTML::is_a_global_custom_element_registry(shadow_root->custom_element_registry()))) {
-
-                shadow_root->set_custom_element_registry(effective_global_custom_element_registry());
-
-            }
-
-            // 3. Otherwise, if inclusiveDescendant is an element:
-            else if (auto* element = as_if<Element>(inclusive_descendant)) {
-                // 1. Set the node document of each attribute in inclusiveDescendant’s attribute list to document.
-                // NB: An attribute node that has not been created yet takes its document when it is.
-                element->move_attribute_nodes_to_document({}, *this);
-
-                // 2. If inclusiveDescendant’s custom element registry is null or inclusiveDescendant’s custom element
-                //    registry’s is scoped is false, then set inclusiveDescendant’s custom element registry to
-                //    document’s effective global custom element registry.
-                if (!element->custom_element_registry() || !element->custom_element_registry()->is_scoped()) {
-                    element->set_custom_element_registry(effective_global_custom_element_registry());
-                }
-            }
-
-            return TraversalDecision::Continue;
-        });
-
-        // 2. For each inclusiveDescendant in node’s shadow-including inclusive descendants that is custom, in
-        //    shadow-including tree order:
-        //    enqueue a custom element callback reaction with inclusiveDescendant, callback name "adoptedCallback", and
-        //    « oldDocument, document ».
-        node.for_each_shadow_including_inclusive_descendant([&](DOM::Node& inclusive_descendant) {
-            if (auto* element = as_if<Element>(inclusive_descendant); element && element->is_custom())
-                element->enqueue_an_adopted_callback_reaction(old_document, *this);
-
-            return TraversalDecision::Continue;
-        });
-
-        // 3. For each inclusiveDescendant in node’s shadow-including inclusive descendants, in shadow-including tree
-        //     order:
-        //    run the adopting steps with inclusiveDescendant and oldDocument.
-        node.for_each_shadow_including_inclusive_descendant([&](auto& inclusive_descendant) {
-            inclusive_descendant.adopted_from(old_document);
-            return TraversalDecision::Continue;
-        });
-
-        // The engine the adopted sheets were attached to belongs to the document they left;
-        // attaching them again is what tells this one that they decide here. Do this after the
-        // adopting steps have minted the shadow root's identities for its new document.
-        for (auto shadow_root : shadow_roots_with_adopted_sheets) {
-            for_each_adopted_style_sheet(AdoptedStyleSheetsAccess::adopted_style_sheets(shadow_root), [&](CSS::StyleSheetState& sheet) {
-                CSS::record_stylesheet_attached(sheet, shadow_root, nullptr);
-                CSS::Invalidation::invalidate_style_after_adopting_style_sheet(shadow_root, sheet);
+    // A sheet adopted into a shadow root travels with it, and its identity in the style engine
+    // belongs to the document it is leaving. Give it up here, while that document is still the
+    // one the sheet answers to, and take a new one below.
+    node.for_each_shadow_including_inclusive_descendant([&](DOM::Node& inclusive_descendant) {
+        if (auto* shadow_root = as_if<ShadowRoot>(inclusive_descendant)) {
+            shadow_roots_with_adopted_sheets.append(*shadow_root);
+            for_each_adopted_style_sheet(AdoptedStyleSheetsAccess::adopted_style_sheets(*shadow_root), [&](CSS::StyleSheetState& sheet) {
+                CSS::record_stylesheet_detached(sheet, *shadow_root);
             });
         }
+        return TraversalDecision::Continue;
+    });
 
-        // AD-HOC: Transfer NodeIterators rooted in `node`'s subtree from old_document to this document.
-        GC::RootVector<GC::Ref<NodeIterator>> node_iterators_to_transfer;
-        for (auto node_iterator : old_document.m_node_iterators) {
-            if (node_iterator->root()->is_shadow_including_inclusive_descendant_of(node))
-                node_iterators_to_transfer.append(*node_iterator);
+    // 1. For each inclusiveDescendant in node’s shadow-including inclusive descendants:
+    node.for_each_shadow_including_inclusive_descendant([&](DOM::Node& inclusive_descendant) {
+        // 1. Set inclusiveDescendant’s node document to document.
+        inclusive_descendant.set_document(Badge<Document> {}, *this);
+
+        if (auto const* registered_observers = inclusive_descendant.registered_observer_list()) {
+            for (auto const& registered_observer : *registered_observers)
+                add_mutation_observer_types(registered_observer->options());
         }
+
+        // 2. If inclusiveDescendant is a shadow root and if any of the following are true:
+        //    - inclusiveDescendant’s custom element registry is null and inclusiveDescendant’s keep custom element
+        //      registry null is false; or
+        //    - inclusiveDescendant’s custom element registry is a global custom element registry,
+        //    then set inclusiveDescendant’s custom element registry to document’s effective global custom element
+        //    registry.
+        if (auto* shadow_root = as_if<ShadowRoot>(inclusive_descendant); shadow_root
+            && ((shadow_root->custom_element_registry() == nullptr && !shadow_root->keep_custom_element_registry_null())
+                || HTML::is_a_global_custom_element_registry(shadow_root->custom_element_registry()))) {
+
+            shadow_root->set_custom_element_registry(effective_global_custom_element_registry());
+
+        }
+
+        // 3. Otherwise, if inclusiveDescendant is an element:
+        else if (auto* element = as_if<Element>(inclusive_descendant)) {
+            // 1. Set the node document of each attribute in inclusiveDescendant’s attribute list to document.
+            // NB: An attribute node that has not been created yet takes its document when it is.
+            element->move_attribute_nodes_to_document({}, *this);
+
+            // 2. If inclusiveDescendant’s custom element registry is null or inclusiveDescendant’s custom element
+            //    registry’s is scoped is false, then set inclusiveDescendant’s custom element registry to
+            //    document’s effective global custom element registry.
+            if (!element->custom_element_registry() || !element->custom_element_registry()->is_scoped()) {
+                element->set_custom_element_registry(effective_global_custom_element_registry());
+            }
+        }
+
+        return TraversalDecision::Continue;
+    });
+
+    // 2. For each inclusiveDescendant in node’s shadow-including inclusive descendants that is custom, in
+    //    shadow-including tree order:
+    //    enqueue a custom element callback reaction with inclusiveDescendant, callback name "adoptedCallback", and
+    //    « oldDocument, document ».
+    node.for_each_shadow_including_inclusive_descendant([&](DOM::Node& inclusive_descendant) {
+        if (auto* element = as_if<Element>(inclusive_descendant); element && element->is_custom())
+            element->enqueue_an_adopted_callback_reaction(old_document, *this);
+
+        return TraversalDecision::Continue;
+    });
+
+    // 3. For each inclusiveDescendant in node’s shadow-including inclusive descendants, in shadow-including tree
+    //     order:
+    //    run the adopting steps with inclusiveDescendant and oldDocument.
+    node.for_each_shadow_including_inclusive_descendant([&](auto& inclusive_descendant) {
+        inclusive_descendant.adopted_from(old_document);
+        return TraversalDecision::Continue;
+    });
+
+    // The engine the adopted sheets were attached to belongs to the document they left;
+    // attaching them again is what tells this one that they decide here. Do this after the
+    // adopting steps have minted the shadow root's identities for its new document.
+    for (auto shadow_root : shadow_roots_with_adopted_sheets) {
+        for_each_adopted_style_sheet(AdoptedStyleSheetsAccess::adopted_style_sheets(shadow_root), [&](CSS::StyleSheetState& sheet) {
+            CSS::record_stylesheet_attached(sheet, shadow_root, nullptr);
+            CSS::Invalidation::invalidate_style_after_adopting_style_sheet(shadow_root, sheet);
+        });
+    }
+
+    // AD-HOC: Transfer NodeIterators rooted in `node`'s subtree from old_document to this document.
+    if (!old_document.m_node_iterators.is_empty()) {
+        GC::RootVector<GC::Ref<NodeIterator>> node_iterators_to_transfer;
+        old_document.m_node_iterators.for_each([&](NodeIterator& node_iterator) {
+            if (node_iterator.root()->is_shadow_including_inclusive_descendant_of(node))
+                node_iterators_to_transfer.append(node_iterator);
+        });
 
         for (NodeIterator& node_iterator : node_iterators_to_transfer) {
-            old_document.m_node_iterators.remove(&node_iterator);
-            m_node_iterators.set(&node_iterator);
+            old_document.m_node_iterators.remove(node_iterator);
+            m_node_iterators.add(*this, m_document_core.node_iterators, node_iterator);
         }
+    }
 
-        // AD-HOC: Live ranges are registered with the document their boundary points belong to. The removal in step 2
-        //         only clamps ranges anchored in node's own tree, so ranges anchored in a parentless node's tree cross
-        //         into this document with their boundaries intact and must be re-registered here.
-        if (!old_document.live_ranges().is_empty()) {
-            GC::RootVector<GC::Ref<Range>> ranges_to_transfer;
-            for (auto& range : old_document.live_ranges()) {
-                if (&range.start_container()->document() == this)
-                    ranges_to_transfer.append(range);
-            }
-            for (auto range : ranges_to_transfer)
-                range->update_owner_document({});
-        }
+    // AD-HOC: Live ranges are registered with the document their boundary points belong to. The removal in step 2
+    //         only clamps ranges anchored in node's own tree, so ranges anchored in a parentless node's tree cross
+    //         into this document with their boundaries intact and must be re-registered here.
+    if (!old_document.m_live_ranges.is_empty()) {
+        GC::RootVector<GC::Ref<Range>> ranges_to_transfer;
+        old_document.m_live_ranges.for_each([&](Range& range) {
+            if (&range.start_container()->document() == this)
+                ranges_to_transfer.append(range);
+        });
+        for (auto range : ranges_to_transfer)
+            range->update_owner_document({});
     }
 }
 
@@ -5199,14 +5179,6 @@ Page const& Document::page() const
     return m_page;
 }
 
-EventTarget* Document::get_parent(Event const& event)
-{
-    if (event.type() == HTML::EventNames::load)
-        return nullptr;
-
-    return m_window.ptr();
-}
-
 // https://html.spec.whatwg.org/multipage/document-lifecycle.html#completely-loaded
 bool Document::is_completely_loaded() const
 {
@@ -5928,26 +5900,35 @@ GC::Ref<TreeWalker> Document::create_tree_walker(Node& root, unsigned what_to_sh
 
 void Document::register_node_iterator(Badge<NodeIterator>, NodeIterator& node_iterator)
 {
-    auto result = m_node_iterators.set(&node_iterator);
-    VERIFY(result == AK::HashSetResult::InsertedNewEntry);
-}
-
-void Document::unregister_node_iterator(Badge<NodeIterator>, NodeIterator& node_iterator)
-{
-    bool was_removed = m_node_iterators.remove(&node_iterator);
-    VERIFY(was_removed);
+    m_node_iterators.add(*this, m_document_core.node_iterators, node_iterator);
 }
 
 void Document::attach_range(Badge<Range>, Range& range)
 {
-    VERIFY(!m_live_ranges.contains(range));
-    m_live_ranges.append(range);
+    m_live_ranges.add(*this, m_document_core.live_ranges, range);
 }
 
 void Document::detach_range(Badge<Range>, Range& range)
 {
-    VERIFY(m_live_ranges.contains(range));
     m_live_ranges.remove(range);
+}
+
+void Document::live_range_boundary_points_set()
+{
+    // NB: Updating a selection or highlight can allocate, and so collect garbage, which takes dead ranges out of the
+    //     registry, so the ranges whose boundary points were set are gathered before any is updated.
+    GC::RootVector<GC::Ref<Range>> ranges;
+    m_live_ranges.for_each([&](Range& range) {
+        if (!(range.m_range_core.flags & RustFFI::RANGE_BOUNDARY_POINT_SET_BY_MUTATION))
+            return;
+        range.m_range_core.flags &= ~RustFFI::RANGE_BOUNDARY_POINT_SET_BY_MUTATION;
+        ranges.append(range);
+    });
+    for (auto& range : ranges) {
+        // NB: The range's start and end stay in its owner document, so only its selection and highlights hear of it.
+        range->update_associated_selection();
+        range->update_associated_highlights(range->m_owner_document);
+    }
 }
 
 void Document::register_document_observer(Badge<DocumentObserver>, DocumentObserver& document_observer)
@@ -6177,7 +6158,7 @@ void Document::check_favicon_after_loading_link_resource()
 
 void Document::set_window(HTML::Window& window)
 {
-    m_window = &window;
+    m_document_core.window = &window;
 }
 
 CSS::StyleSheetList& Document::style_sheets()
@@ -6451,7 +6432,7 @@ void Document::run_unloading_cleanup_steps()
     // The User Agent MUST stop all sources of a globalObject in the following conditions:
     // 1. If globalObject is a Window object and the unloading document cleanup steps are executed for its associated
     //    document.
-    if (auto navigator = m_window ? m_window->navigator_if_created() : nullptr) {
+    if (auto navigator = this->window() ? this->window()->navigator_if_created() : nullptr) {
         if (auto media_devices = navigator->media_devices_if_created())
             media_devices->stop_all_sources();
     }
@@ -6843,7 +6824,7 @@ void Document::set_browsing_context(GC::Ptr<HTML::BrowsingContext> browsing_cont
 
 void Document::set_style_node_id(CSS::StyleNodeID style_node_id)
 {
-    m_style_node_id = style_node_id;
+    m_core.style_node_id = style_node_id;
     // The identity may have named a node that has since left, and the layout arena keys layout tree update marks by
     // identity alone, so the document starts with none.
     if (m_layout_node_arena && style_node_id != 0)
@@ -8719,8 +8700,8 @@ int Document::compare_elements_in_tree_order_for_composite_order(Element& first,
         return 0;
     };
 
-    if (m_element_tree_positions_dom_tree_version != dom_tree_version()) {
-        m_element_tree_positions_dom_tree_version = dom_tree_version();
+    if (m_document_core.element_tree_positions_dom_tree_version != dom_tree_version()) {
+        m_document_core.element_tree_positions_dom_tree_version = dom_tree_version();
         m_element_tree_positions.clear();
         m_tree_order_compares_at_dom_tree_version = 0;
     }
@@ -8741,12 +8722,6 @@ int Document::compare_elements_in_tree_order_for_composite_order(Element& first,
     if (!first_position.has_value() || !second_position.has_value())
         return compare_in_tree();
     return *first_position < *second_position ? -1 : 1;
-}
-
-void Document::keep_element_tree_positions_across_attribute_change(u64 version_before)
-{
-    if (m_element_tree_positions_dom_tree_version == version_before)
-        m_element_tree_positions_dom_tree_version = dom_tree_version();
 }
 
 bool Document::has_associated_animations() const
@@ -9665,18 +9640,9 @@ void Document::subtree_was_moved(Badge<DOM::Node>, DOM::Node& subtree, DOM::Node
             return TraversalDecision::Continue;
 
         auto& scope_root = element->root();
-        if (id.has_value()) {
-            // NB: Descendants in a nested shadow tree keep their original tree scope.
-            auto& previous_root = &scope_root == &new_root ? old_root : scope_root;
-            if (&previous_root != &scope_root) {
-                if (auto* shadow_root = as_if<ShadowRoot>(previous_root))
-                    shadow_root->element_by_id().remove(*id, *element);
-                else
-                    element_by_id().remove(*id, *element);
-            }
-            element->document_or_shadow_root_element_by_id_map().add(*id, *element);
+        // NB: libweb_rust has moved the element between the maps of elements by ID, see Rust/src/dom/id_map.rs.
+        if (id.has_value())
             moved_ids = true;
-        }
 
         if (m_potentially_named_elements.remove_first_matching([&](auto& existing) { return existing.ptr() == element; }))
             named_elements_changed = true;
@@ -9729,13 +9695,9 @@ void Document::element_id_changed(Badge<DOM::Element>, GC::Ref<DOM::Element> ele
         (void)m_potentially_named_elements.remove_first_matching([element](auto& e) { return e == element; });
     }
 
+    // NB: libweb_rust has moved the element between the entries of the map of elements by ID, see
+    //     Rust/src/dom/id_map.rs.
     auto new_id = element->id();
-    if (old_id.has_value()) {
-        element->document_or_shadow_root_element_by_id_map().remove(old_id.value(), element);
-    }
-    if (new_id.has_value()) {
-        element->document_or_shadow_root_element_by_id_map().add(new_id.value(), element);
-    }
     note_svg_paint_resources_changed();
     if (old_id.has_value())
         republish_svg_patterns_inheriting_from(*old_id);
@@ -9754,8 +9716,8 @@ void Document::element_with_id_was_added(Badge<DOM::Element>, GC::Ref<DOM::Eleme
             did_add_supported_property_name();
     }
 
+    // NB: libweb_rust has put the element in the map of elements by ID, see Rust/src/dom/id_map.rs.
     if (auto id = element->id(); id.has_value()) {
-        element->document_or_shadow_root_element_by_id_map().add(id.value(), element);
         note_svg_paint_resources_changed();
         republish_svg_patterns_inheriting_from(*id);
     }
@@ -9768,8 +9730,8 @@ void Document::element_with_id_was_removed(Badge<DOM::Element>, GC::Ref<DOM::Ele
 
     (void)m_potentially_named_elements.remove_first_matching([element](auto& e) { return e == element; });
 
+    // NB: libweb_rust has taken the element out of the map of elements by ID, see Rust/src/dom/id_map.rs.
     if (auto id = element->id(); id.has_value()) {
-        element->document_or_shadow_root_element_by_id_map().remove(id.value(), element);
         note_svg_paint_resources_changed();
         republish_svg_patterns_inheriting_from(*id);
     }
@@ -11957,6 +11919,12 @@ GC::Ptr<HTML::CustomElementRegistry> Document::custom_element_registry() const
 }
 
 // https://dom.spec.whatwg.org/#effective-global-custom-element-registry
+void Document::set_custom_element_registry(GC::Ptr<HTML::CustomElementRegistry> custom_element_registry)
+{
+    m_custom_element_registry = custom_element_registry;
+    m_document_core.custom_element_registry_is_global = HTML::is_a_global_custom_element_registry(custom_element_registry);
+}
+
 GC::Ptr<HTML::CustomElementRegistry> Document::effective_global_custom_element_registry() const
 {
     // A document document’s effective global custom element registry is:
@@ -12001,13 +11969,6 @@ void Document::upgrade_particular_elements(GC::Ref<HTML::CustomElementRegistry> 
         element->enqueue_a_custom_element_upgrade_reaction(definition);
         return TraversalDecision::Continue;
     });
-}
-
-ElementByIdMap& Document::element_by_id() const
-{
-    if (!m_element_by_id)
-        m_element_by_id = make<ElementByIdMap>();
-    return *m_element_by_id;
 }
 
 Utf16String Document::dump_display_list(Painting::DisplayListDumpOptions const& options)

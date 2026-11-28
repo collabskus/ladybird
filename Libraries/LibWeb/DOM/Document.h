@@ -52,6 +52,7 @@
 #include <LibWeb/DOM/Range.h>
 #include <LibWeb/DOM/ShadowRoot.h>
 #include <LibWeb/DOM/ViewportClient.h>
+#include <LibWeb/DOM/WeakCellRegistry.h>
 #include <LibWeb/Export.h>
 #include <LibWeb/Forward.h>
 #include <LibWeb/HTML/DocumentReadyState.h>
@@ -353,11 +354,12 @@ struct PendingFullscreenEvent {
     void visit_edges(GC::Cell::Visitor&) const;
 };
 
+// NB: libweb_rust allocates, traces and destroys every document, and makes the prefix of each, over which C++
+//     constructs the rest, see Rust/src/dom/node_objects.rs.
 class WEB_API Document
     : public ParentNode
     , public HTML::GlobalEventHandlers {
     WEB_WRAPPABLE(Document, ParentNode);
-    GC_DECLARE_ALLOCATOR(Document);
 
 public:
     enum class Type {
@@ -383,17 +385,18 @@ public:
     u64 option_selectedness_version() const { return m_option_selectedness_version; }
     void bump_option_selectedness_version() { ++m_option_selectedness_version; }
 
-    using HTMLCollectionAttributeInvalidationType = HTMLCollectionCacheRegistration::AttributeInvalidationType;
-    using HTMLCollectionAttributeInvalidationTypes = HTMLCollectionCacheRegistration::AttributeInvalidationTypes;
-
-    void register_valid_html_collection_cache(HTMLCollectionAttributeInvalidationType) const;
-    void unregister_valid_html_collection_cache(HTMLCollectionAttributeInvalidationType) const;
-    bool has_valid_html_collection_caches() const { return m_html_collection_attribute_invalidation_types != 0; }
-    HTMLCollectionAttributeInvalidationTypes html_collection_attribute_invalidation_types_for_attribute(Utf16FlyString const& local_name, Optional<Utf16FlyString> const& namespace_) const;
+    // The stamp of the last change to an attribute of the given type of an element whose node document this is, which
+    // libweb_rust takes (see Rust/src/dom/collection.rs), for the collections whose filters read it.
+    u64 collection_attribute_version(u8 attribute_type) const { return m_document_core.collection_attribute_versions[attribute_type - 1]; }
 
     // The record types any observer registered in this document has ever asked for. A type stays set.
     void add_mutation_observer_types(MutationObserverOptions const&);
     bool has_mutation_observers_of_type(Utf16FlyString const& type) const;
+
+    // Whether something but the document's mutation observers hears of every mutation in it: an assistive technology,
+    // the document's translator or DevTools. libweb_rust reads it as well.
+    bool has_mutation_listener() const { return m_document_core.flags & RustFFI::DOCUMENT_HAS_MUTATION_LISTENER; }
+    void update_has_mutation_listener();
 
     // Everything a style input record cannot name by an identity of its own: the viewport moving,
     // a counter style arriving, or another untracked environment input changing. A record taken under one version
@@ -407,7 +410,7 @@ public:
         return identity;
     }
 
-    bool preserve_selection_offsets_during_identical_character_data_replacement() const { return m_preserve_selection_offsets_during_identical_character_data_replacement; }
+    bool preserve_selection_offsets_during_identical_character_data_replacement() const { return m_document_core.flags & RustFFI::DOCUMENT_PRESERVES_SELECTION_OFFSETS_DURING_IDENTICAL_REPLACEMENT; }
 
     WebIDL::ExceptionOr<void> populate_with_html_head_and_body();
 
@@ -588,7 +591,6 @@ public:
     void ensure_style_engine_tracks_tree();
 
     // The document's identity in the style mirror, which only names it as the root of the DOM child sequence.
-    [[nodiscard]] CSS::StyleNodeID style_node_id() const { return m_style_node_id; }
     void set_style_node_id(CSS::StyleNodeID);
 
     Page& page();
@@ -831,19 +833,27 @@ public:
     bool parser_cannot_change_the_mode() const { return m_parser_cannot_change_the_mode; }
     void set_parser_cannot_change_the_mode(bool parser_cannot_change_the_mode) { m_parser_cannot_change_the_mode = parser_cannot_change_the_mode; }
 
-    Type document_type() const { return m_type; }
-    void set_document_type(Type type) { m_type = type; }
+    // https://dom.spec.whatwg.org/#concept-document-type
+    Type document_type() const { return (m_document_core.flags & RustFFI::DOCUMENT_IS_HTML_DOCUMENT) ? Type::HTML : Type::XML; }
+    void set_document_type(Type type)
+    {
+        if (type == Type::HTML)
+            m_document_core.flags |= RustFFI::DOCUMENT_IS_HTML_DOCUMENT;
+        else
+            m_document_core.flags &= ~RustFFI::DOCUMENT_IS_HTML_DOCUMENT;
+    }
 
     // https://dom.spec.whatwg.org/#html-document
-    bool is_html_document() const { return m_type == Type::HTML; }
+    bool is_html_document() const { return document_type() == Type::HTML; }
 
     // https://dom.spec.whatwg.org/#xml-document
-    bool is_xml_document() const { return m_type == Type::XML; }
+    bool is_xml_document() const { return document_type() == Type::XML; }
 
     using ImportNodeOptions = Bindings::ImportNodeOptions;
     WebIDL::ExceptionOr<GC::Ref<Node>> import_node(GC::Ref<Node> node, ImportNodeOptions const&);
     WebIDL::ExceptionOr<GC::Ref<Node>> import_node(GC::Ref<Node> node, Variant<bool, ImportNodeOptions> const&);
     void adopt_node_steps(Node&);
+    void adopt_node_from_other_document(Node&, Document& old_document);
     WebIDL::ExceptionOr<GC::Ref<Node>> adopt_node(GC::Ref<Node>);
 
     DocumentType const* doctype() const;
@@ -922,7 +932,7 @@ public:
 
     Utf16String last_modified() const;
 
-    [[nodiscard]] GC::Ptr<HTML::Window> window() const { return m_window; }
+    [[nodiscard]] GC::Ptr<HTML::Window> window() const { return m_document_core.window; }
 
     void set_window(HTML::Window&);
 
@@ -1002,8 +1012,6 @@ public:
 
     void increment_ignore_destructive_writes_counter() { m_ignore_destructive_writes_counter++; }
     void decrement_ignore_destructive_writes_counter() { m_ignore_destructive_writes_counter--; }
-
-    virtual EventTarget* get_parent(Event const&) override;
 
     Utf16String dump_dom_tree_as_json() const;
 
@@ -1103,12 +1111,13 @@ public:
     GC::Ref<TreeWalker> create_tree_walker(Node& root, unsigned what_to_show, GC::Ptr<NodeFilter>);
 
     void register_node_iterator(Badge<NodeIterator>, NodeIterator&);
-    void unregister_node_iterator(Badge<NodeIterator>, NodeIterator&);
 
     void attach_range(Badge<Range>, Range&);
     void detach_range(Badge<Range>, Range&);
 
-    Range::DocumentLiveRangeList& live_ranges() { return m_live_ranges; }
+    // Tells the selection and the highlights of each live range whose boundary point libweb_rust set while running the
+    // live range pre-remove steps of the change.
+    void live_range_boundary_points_set();
 
     void register_document_observer(Badge<DocumentObserver>, DocumentObserver&);
     void unregister_document_observer(Badge<DocumentObserver>, DocumentObserver&);
@@ -1116,13 +1125,6 @@ public:
     void register_svg_use_element(Badge<SVG::SVGUseElement>, SVG::SVGUseElement&);
     void unregister_svg_use_element(Badge<SVG::SVGUseElement>, SVG::SVGUseElement&);
     SVG::SVGUseElement::DocumentUseElementList& svg_use_elements() { return m_svg_use_elements; }
-
-    template<typename Callback>
-    void for_each_node_iterator(Callback callback)
-    {
-        for (auto& node_iterator : m_node_iterators)
-            callback(*node_iterator);
-    }
 
     bool has_completed_style_update() const { return m_has_completed_style_update; }
     bool has_dirty_style_attributes() const { return !m_elements_with_dirty_style_attributes.is_empty(); }
@@ -1472,10 +1474,6 @@ public:
     // animations by composite order. Two distinct elements of this document take no walk of their siblings once a tree
     // has been asked about often enough, so that sorting many sibling elements is not quadratic in them per comparison.
     int compare_elements_in_tree_order_for_composite_order(Element& first, Element& second);
-    // An attribute moves the DOM tree version, from `version_before`, but no element: the tree positions held at that
-    // version stand.
-    void keep_element_tree_positions_across_attribute_change(u64 version_before);
-
     // https://www.w3.org/TR/web-animations-1/#pending-animation-event-queue
     // Appends an event of `animation` to the document's pending animation event queue, which holds what the event is
     // and creates it only as the document dispatches it.
@@ -1580,8 +1578,8 @@ public:
     // Whether a node in this document has ever carried a blocking wheel event listener. It never
     // goes back to false: a node that stopped carrying one still has descendants whose inherited
     // state has to be derived when they move.
-    void set_may_have_blocking_wheel_event_listener() { m_may_have_blocking_wheel_event_listener = true; }
-    [[nodiscard]] bool may_have_blocking_wheel_event_listener() const { return m_may_have_blocking_wheel_event_listener; }
+    void set_may_have_blocking_wheel_event_listener() { m_document_core.flags |= RustFFI::DOCUMENT_MAY_HAVE_BLOCKING_WHEEL_EVENT_LISTENER; }
+    [[nodiscard]] bool may_have_blocking_wheel_event_listener() const { return m_document_core.flags & RustFFI::DOCUMENT_MAY_HAVE_BLOCKING_WHEEL_EVENT_LISTENER; }
     // The page's wheel event listener state generation at the newest change to this document's blocking listeners.
     u64 wheel_event_listener_state_generation() const { return m_wheel_event_listener_state_generation; }
     void set_wheel_event_listener_state_generation(u64 generation) { m_wheel_event_listener_state_generation = generation; }
@@ -1844,8 +1842,6 @@ public:
     void add_render_blocking_element(GC::Ref<Element>);
     void remove_render_blocking_element(GC::Ref<Element>);
 
-    ElementByIdMap& element_by_id() const;
-
     // https://fullscreen.spec.whatwg.org/#run-the-fullscreen-steps
     void run_fullscreen_steps();
     void append_pending_fullscreen_change(PendingFullscreenEvent::Type type, GC::Ref<Element> element, Fullscreen::RequestType request_type);
@@ -1904,7 +1900,7 @@ public:
     bool tree_references_id_from_aria(Node const& root, Utf16FlyString const& id) const;
 
     GC::Ptr<HTML::CustomElementRegistry> custom_element_registry() const;
-    void set_custom_element_registry(GC::Ptr<HTML::CustomElementRegistry> custom_element_registry) { m_custom_element_registry = custom_element_registry; }
+    void set_custom_element_registry(GC::Ptr<HTML::CustomElementRegistry>);
     GC::Ptr<HTML::CustomElementRegistry> effective_global_custom_element_registry() const;
 
     void upgrade_particular_elements(GC::Ref<HTML::CustomElementRegistry>, GC::Ref<HTML::CustomElementDefinition>, Utf16FlyString local_name, Optional<Utf16FlyString> name = {});
@@ -1920,8 +1916,18 @@ public:
 protected:
     virtual void visit_edges(Cell::Visitor&) override;
 
-    Document(Page&, GC::Ref<EventTarget> relevant_global_event_target, URL::URL const&, TemporaryDocumentForFragmentParsing = TemporaryDocumentForFragmentParsing::No);
+    Document(RustMadePrefix, Page&, GC::Ref<EventTarget> relevant_global_event_target, URL::URL const&, TemporaryDocumentForFragmentParsing = TemporaryDocumentForFragmentParsing::No);
     void initialize_document();
+
+    // A new document of the class T, whose node document is itself, with the relevant global object
+    // `relevant_global_event_target`. libweb_rust allocates it and makes its prefix, over which C++ constructs the
+    // payload of T with `args`.
+    template<typename T, typename... Args>
+    static GC::Ref<T> allocate_document(Page& page, GC::Ref<EventTarget> relevant_global_event_target, Args&&... args)
+    {
+        auto& document = *RustFFI::rust_dom_create_document(NodeClassTraits<T>::id, relevant_global_event_target.ptr());
+        return GC::CellConstructionHook<T>::construct_payload(document, page, relevant_global_event_target, forward<Args>(args)...);
+    }
 
 private:
     bool script_edits_for_the_user() const;
@@ -2036,6 +2042,14 @@ private:
 
     void create_style_computer();
 
+    // The state of the document that libweb_rust's DOM algorithms read, whose layout libweb_rust defines (see
+    // Rust/src/dom/node_core.rs), which reads it in place.
+    // NB: In a union, so that Document(RustMadePrefix, ...) can leave it as libweb_rust made it, and libweb_rust
+    //     releases what it holds.
+    union {
+        RustFFI::DocumentCore m_document_core;
+    };
+
     GC::Ref<Page> m_page;
     GC::Ptr<CSS::StyleComputer> m_style_computer;
     GC::Ptr<CSS::FontComputer> m_font_computer;
@@ -2045,9 +2059,7 @@ private:
     URL::URL m_url;
     mutable Optional<String> m_serialized_url;
     mutable Optional<String> m_serialized_base_url;
-    mutable OwnPtr<ElementByIdMap> m_element_by_id;
 
-    GC::Ptr<HTML::Window> m_window;
     GC::Ref<DOM::EventTarget> m_relevant_global_event_target;
 
     RefPtr<Layout::NodeArena> m_layout_node_arena;
@@ -2122,9 +2134,6 @@ private:
     SubtreeInsertionScope* m_subtree_insertion_scope { nullptr };
 
     bool m_parser_cannot_change_the_mode { false };
-
-    // https://dom.spec.whatwg.org/#concept-document-type
-    Type m_type { Type::XML };
 
     // https://html.spec.whatwg.org/multipage/interaction.html#focused-area-of-the-document
     GC::Ptr<Node> m_focused_area;
@@ -2256,7 +2265,6 @@ private:
     bool m_has_completed_style_update { false };
     bool m_counter_style_scopes_need_update { true };
     bool m_style_engine_tracks_tree { false };
-    CSS::StyleNodeID m_style_node_id;
     GC::WeakHashSet<Element> m_elements_with_dirty_style_attributes;
     // Elements whose style attribute a style update left out of sync with their inline style, as nothing of the style
     // engine read it then.
@@ -2278,10 +2286,14 @@ private:
     // The inputs the style update that flew was sealed with, which its drain takes its reactions in against.
     Optional<CSS::StyleUpdateInputs> m_flown_style_update_inputs;
 
-    HashTable<GC::Ptr<NodeIterator>> m_node_iterators;
+    // NB: Every NodeIterator is registered with its root's node document, which keeps them weakly, so that libweb_rust
+    //     can walk them in place, see Rust/src/dom/weak_cells.rs.
+    LazyWeakCellRegistry<NodeIterator> m_node_iterators;
 
-    // A live Range keeps its owner document alive and removes itself from this list when finalized.
-    Range::DocumentLiveRangeList m_live_ranges;
+    // https://dom.spec.whatwg.org/#concept-live-range
+    // NB: A live range keeps its owner document alive, and this keeps the live ranges weakly, so that libweb_rust can
+    //     walk them in place, see Rust/src/dom/weak_cells.rs.
+    LazyWeakCellRegistry<Range> m_live_ranges;
 
     // Document should not visit DocumentObserver to avoid leaks.
     // It's responsibility of object that requires DocumentObserver to keep it alive.
@@ -2380,6 +2392,7 @@ private:
     bool m_spelling_error_states_are_stale { false };
     bool m_custom_highlight_states_are_stale { false };
     bool m_has_registered_custom_highlight_ranges { false };
+    bool m_custom_highlight_observers_read_static_ranges { false };
     u64 m_custom_highlight_states_dom_tree_version { 0 };
     u64 m_custom_highlight_states_character_data_version { 0 };
     u64 m_custom_highlight_states_row_generation { 0 };
@@ -2398,10 +2411,13 @@ private:
         bool needs_update { true };
     };
     Array<HighlightStyleObservability, 4> m_highlight_style_observability;
+    // The DOM tree version of the document when the states above last took a change to the tree into account, by all
+    // starting to need an update.
+    u64 m_highlight_style_observability_dom_tree_version { 0 };
     HighlightStyleObservability& highlight_style_observability(CSS::PseudoElement);
+    void mark_highlight_styles_for_dom_tree_changes();
     void update_highlight_style_observability(CSS::PseudoElement);
     bool custom_highlight_static_ranges_may_have_changed() const;
-    bool m_custom_highlight_observers_read_static_ranges { false };
     u64 m_custom_highlight_observers_character_data_version { 0 };
 
     // NOTE: This is a cache to make finding the first <base href> or <base target> element O(1).
@@ -2479,7 +2495,6 @@ private:
     // The tree position of every element of the document by its unique ID, valid for one DOM tree version. Sorting
     // animations fills it once it asked the tree enough at that version.
     HashMap<UniqueNodeID, u32> m_element_tree_positions;
-    u64 m_element_tree_positions_dom_tree_version { 0 };
     u32 m_tree_order_compares_at_dom_tree_version { 0 };
     u32 m_element_count_at_last_tree_positions_walk { 0 };
 
@@ -2524,7 +2539,6 @@ private:
     // Whether a layout update requested web faces its layout wanted, which may have resolved at once.
     bool m_requested_wanted_font_faces { false };
     bool m_may_have_scroll_snap_areas { false };
-    bool m_may_have_blocking_wheel_event_listener { false };
     u64 m_wheel_event_listener_state_generation { 0 };
     bool m_may_have_dom_paint_facts { false };
 
@@ -2570,15 +2584,7 @@ private:
     mutable Vector<GC::Weak<HTML::HTMLLabelElement>> m_label_elements;
     mutable u64 m_label_elements_dom_tree_version { NumericLimits<u64>::max() };
     u64 m_option_selectedness_version { 0 };
-    mutable Array<u64, to_underlying(HTMLCollectionAttributeInvalidationType::Count)> m_html_collection_attribute_invalidation_type_counts {};
-    mutable HTMLCollectionAttributeInvalidationTypes m_html_collection_attribute_invalidation_types { 0 };
 
-    enum class MutationObserverType : u8 {
-        ChildList = 1 << 0,
-        Attributes = 1 << 1,
-        CharacterData = 1 << 2,
-    };
-    u8 m_mutation_observer_types { 0 };
     u64 m_style_environment_version { 0 };
     u64 m_next_counter_style_environment_identity { 1 };
 
@@ -2634,7 +2640,6 @@ private:
     bool m_had_user_edits { false };
     bool m_inside_clipboard_exec_command { false };
     bool m_running_editing_command_action { false };
-    bool m_preserve_selection_offsets_during_identical_character_data_replacement { false };
 
     // https://w3c.github.io/editing/docs/execCommand/#default-single-line-container-name
     Utf16FlyString m_default_single_line_container_name { HTML::TagNames::div };

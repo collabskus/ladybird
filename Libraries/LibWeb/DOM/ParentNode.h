@@ -11,9 +11,10 @@
 
 namespace Web::DOM {
 
+class RootedNodeList;
+
 class WEB_API ParentNode : public Node {
     WEB_NON_IDL_WRAPPABLE(ParentNode, Node);
-    GC_DECLARE_ALLOCATOR(ParentNode);
 
 public:
     template<typename F>
@@ -43,20 +44,30 @@ public:
     GC::Ptr<Element> get_element_by_id(Utf16View id) const;
 
 protected:
-    ParentNode(Document& document, NodeType type)
-        : Node(document, type)
-    {
-    }
+    explicit ParentNode(VtableProbe);
+    explicit ParentNode(RustMadePrefix);
 
 private:
     friend class Node;
 
     GC::Ref<HTMLCollection> create_elements_by_tag_name_collection(Utf16FlyString const&);
 
-    // The counters behind Node::dom_tree_version() and Node::character_data_version(), for the tree rooted here.
-    u64 m_dom_tree_version { 0 };
-    u64 m_character_data_version { 0 };
+    // The counters behind Node::dom_tree_version() and Node::character_data_version(), for the tree rooted here, whose
+    // layout libweb_rust defines (see Rust/src/dom/tree_version.rs), which reads and moves them in place.
+    // NB: In a union, so that ParentNode(RustMadePrefix) can leave it as libweb_rust made it.
+    union {
+        RustFFI::ParentNodeCore m_parent_node_core;
+    };
 };
+
+enum class InTreeOrder : u8 {
+    No,
+    Yes,
+};
+
+// Appends the elements of the connected tree whose root is scope_root, a document or a shadow root, whose ID is id to
+// result, which libweb_rust looks up in the tree's map of elements by ID.
+void elements_with_id(Node const& scope_root, Utf16View id, InTreeOrder, RootedNodeList& result);
 
 template<typename U>
 inline U* Node::first_flat_tree_ancestor_of_type()

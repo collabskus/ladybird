@@ -195,7 +195,6 @@ void Element::RareData::visit_edges(Cell::Visitor& visitor)
 {
     Node::RareData::visit_edges(visitor);
     SlottableMixin::RareData::visit_edges(visitor);
-    visitor.visit(attribute_map);
     visitor.visit(class_list);
     visitor.visit(part_list);
     if (custom_element_reaction_queue) {
@@ -304,8 +303,6 @@ Element::PseudoElementData const* Element::pseudo_element_data() const
     return rare_data ? rare_data->pseudo_element_data.ptr() : nullptr;
 }
 
-GC_DEFINE_ALLOCATOR(Element);
-
 static void invalidate_content_blocker_style_if_needed(Element& element)
 {
     if (!element.is_connected())
@@ -333,60 +330,53 @@ static void for_each_ascii_whitespace_separated_token(Utf16View input, Function<
     }
 }
 
-NonnullOwnPtr<Element::AttributeList> Element::AttributeList::create(size_t capacity)
-{
-    VERIFY(capacity > 0 && capacity <= NumericLimits<u32>::max());
-    auto allocation_size = Checked<size_t>(capacity);
-    allocation_size *= sizeof(Attribute);
-    allocation_size += sizeof(AttributeList);
-    auto* memory = AttributeList::operator new(allocation_size.value());
-    return adopt_own(*new (memory) AttributeList(static_cast<u32>(capacity)));
-}
-
-Element::AttributeList::~AttributeList()
-{
-    for (auto& attribute : span())
-        attribute.~Attribute();
-}
-
-NonnullOwnPtr<Element::AttributeList> Element::AttributeList::ensure_room_for_one_more(NonnullOwnPtr<AttributeList> list)
-{
-    if (list->m_size < list->m_capacity)
-        return list;
-    return list->moved_into_new_list(max(static_cast<size_t>(list->m_capacity) * 2, static_cast<size_t>(4)));
-}
-
-NonnullOwnPtr<Element::AttributeList> Element::AttributeList::moved_into_new_list(size_t capacity)
-{
-    VERIFY(capacity >= m_size);
-    auto new_list = create(capacity);
-    for (auto& attribute : span())
-        new (&new_list->attributes()[new_list->m_size++]) Attribute(move(attribute));
-    return new_list;
-}
-
-void Element::AttributeList::unchecked_append(QualifiedName name, Utf16String value)
-{
-    VERIFY(m_size < m_capacity);
-    new (&attributes()[m_size++]) Attribute(move(name), move(value));
-}
-
-void Element::AttributeList::remove(size_t index)
-{
-    VERIFY(index < m_size);
-    auto* attributes = this->attributes();
-    for (size_t i = index; i + 1 < m_size; ++i)
-        attributes[i] = move(attributes[i + 1]);
-    attributes[--m_size].~Attribute();
-}
-
-Element::Element(Document& document, DOM::QualifiedName qualified_name)
-    : ParentNode(document, NodeType::ELEMENT_NODE)
-    , m_qualified_name(move(qualified_name))
+Element::Element(VtableProbe probe)
+    : ParentNode(probe)
+    , m_element_core {
+        .qualified_name = QualifiedName(probe),
+        .id = {},
+        .classes = {},
+        .attributes = {},
+        .subtree_name_filter = 0,
+        .style_attribute_is_dirty = false,
+        .flags = 0,
+        .reflection_flags = 0,
+        .shadow_root = {},
+        .parent_child_index_generation = 0,
+        .child_index = 0,
+        .child_index_of_type = 0,
+        .assigned_slot = {},
+    }
 {
 }
 
-Element::~Element() = default;
+// NB: Leaves the core of the element as libweb_rust made it. The default member initializers give the other members the
+//     values libweb_rust gave them, which for an element of a class with a payload include the custom element state
+//     "undefined".
+Element::Element(RustMadePrefix prefix)
+    : ParentNode(prefix)
+{
+    // NB: libweb_rust reads an element as the ElementPrefix it starts with.
+    static_assert(sizeof(Element) == sizeof(RustFFI::ElementPrefix));
+    static_assert(offsetof(Element, m_element_core) == offsetof(RustFFI::ElementPrefix, core));
+    static_assert(offsetof(Element, m_inline_declarations) == offsetof(RustFFI::ElementPrefix, inline_declarations));
+    static_assert(offsetof(Element, m_installed_style) == offsetof(RustFFI::ElementPrefix, installed_style));
+    static_assert(offsetof(Element, m_animation_style_generation) == offsetof(RustFFI::ElementPrefix, animation_style_generation));
+    static_assert(offsetof(Element, m_animation_subtree_style_generation) == offsetof(RustFFI::ElementPrefix, animation_subtree_style_generation));
+    static_assert(offsetof(Element, m_published_presentational_hint_properties) == offsetof(RustFFI::ElementPrefix, published_presentational_hint_properties));
+    static_assert(offsetof(Element, m_custom_element_state) == offsetof(RustFFI::ElementPrefix, custom_element_state));
+    static_assert(offsetof(Element, m_inline_style) == offsetof(RustFFI::ElementPrefix, inline_style));
+    static_assert(offsetof(Element, m_lang_value) == offsetof(RustFFI::ElementPrefix, lang_value));
+
+    // NB: The fields libweb_rust reads start after all of the base class, where every C++ ABI places them, and not in
+    //     its tail padding, where only the Itanium ABI could.
+    static_assert(offsetof(Element, m_element_core) >= sizeof(ParentNode));
+}
+
+Element::~Element()
+{
+    m_element_core.~ElementCore();
+}
 
 void Element::finalize()
 {
@@ -395,43 +385,16 @@ void Element::finalize()
     finalize_animations();
 }
 
-void Element::append_to_attribute_list(QualifiedName name, Utf16String value)
-{
-    add_to_subtree_name_filter(name_filter_bit(name.local_name()));
-    if (!m_attributes)
-        m_attributes = AttributeList::create(1);
-    else
-        m_attributes = AttributeList::ensure_room_for_one_more(m_attributes.release_nonnull());
-    m_attributes->unchecked_append(move(name), move(value));
-}
-
 void Element::add_to_subtree_name_filter(u64 bits)
 {
     // An element's filter holds those of its children, so the walk up ends at the first that has the bits.
-    for (auto* element = this; element && (element->m_subtree_name_filter & bits) != bits; element = element->parent_element().ptr())
-        element->m_subtree_name_filter |= bits;
+    for (auto* element = this; element && (element->m_element_core.subtree_name_filter & bits) != bits; element = element->parent_element().ptr())
+        element->m_element_core.subtree_name_filter |= bits;
 }
 
 void Element::ensure_attribute_capacity(size_t capacity)
 {
-    if (capacity == 0)
-        return;
-    if (!m_attributes)
-        m_attributes = AttributeList::create(capacity);
-    else if (m_attributes->capacity() < capacity)
-        m_attributes = m_attributes->moved_into_new_list(capacity);
-}
-
-void Element::synchronize_attribute(Utf16FlyString const& qualified_name) const
-{
-    if (m_style_attribute_is_dirty && qualified_name == HTML::AttributeNames::style)
-        synchronize_style_attribute();
-}
-
-void Element::synchronize_attribute_ns(Optional<Utf16FlyString> const& namespace_, Utf16FlyString const& local_name) const
-{
-    if (m_style_attribute_is_dirty && !namespace_.has_value() && local_name == HTML::AttributeNames::style)
-        synchronize_style_attribute();
+    RustFFI::rust_dom_reserve_attributes(this, capacity);
 }
 
 void Element::synchronize_all_attributes() const
@@ -439,44 +402,60 @@ void Element::synchronize_all_attributes() const
     synchronize_style_attribute();
 }
 
-Optional<size_t> Element::find_attribute_index(Utf16FlyString const& qualified_name) const
+// https://dom.spec.whatwg.org/#handle-attribute-changes
+void RustAttributeHooks::attribute_changed(Node* node, QualifiedName::Impl* name_parts, size_t old_raw_value, size_t new_raw_value, u8 steps)
 {
-    Utf16FlyString const* effective_name = &qualified_name;
-    Utf16FlyString lowercase_name;
-    if (namespace_uri() == Namespace::HTML && document().is_html_document()) {
-        lowercase_name = qualified_name.to_ascii_lowercase();
-        effective_name = &lowercase_name;
-    }
+    auto& element = static_cast<Element&>(*node);
+    QualifiedName name { *name_parts };
+    Optional<Utf16String> old_value;
+    if (!(steps & RustFFI::ATTRIBUTE_CHANGE_OLD_VALUE_IS_NULL))
+        old_value = Utf16String::from_raw(old_raw_value);
+    Optional<Utf16String> new_value;
+    if (!(steps & RustFFI::ATTRIBUTE_CHANGE_NEW_VALUE_IS_NULL))
+        new_value = Utf16String::from_raw(new_raw_value);
 
-    synchronize_attribute(*effective_name);
+    // NB: Mutations during a recorded editing command must go through the Editing proxy functions.
+    if (steps & RustFFI::ATTRIBUTE_CHANGE_NOTIFY_EDITING_HISTORY)
+        element.document().editing_history_if_exists()->notify_dom_mutation();
 
-    if (!m_attributes)
-        return {};
+    // 1. Queue a mutation record of "attributes" for element with attribute’s local name, attribute’s namespace, oldValue, « », « », null, and null.
+    if (steps & RustFFI::ATTRIBUTE_CHANGE_QUEUE_MUTATION_RECORD)
+        element.queue_mutation_record(MutationType::attributes, name.local_name(), name.namespace_(), old_value, {}, {}, nullptr, nullptr);
 
-    for (size_t index = 0; index < m_attributes->size(); ++index) {
-        if (m_attributes->at(index).name.as_string() == *effective_name)
-            return index;
-    }
-    return {};
+    // 2. If element is custom, then enqueue a custom element callback reaction with element, callback name "attributeChangedCallback",
+    //    and « attribute’s local name, oldValue, newValue, attribute’s namespace ».
+    if (steps & RustFFI::ATTRIBUTE_CHANGE_ENQUEUE_CUSTOM_ELEMENT_REACTION)
+        element.enqueue_an_attribute_changed_callback_reaction(name.local_name(), old_value, new_value, name.namespace_());
+
+    // 3. Run the attribute change steps with element, attribute’s local name, oldValue, newValue, and attribute’s namespace.
+    // NB: libweb_rust compared the values, and says whether they differ.
+    if (steps & RustFFI::ATTRIBUTE_CHANGE_RUN_ATTRIBUTE_CHANGE_STEPS)
+        element.run_attribute_change_steps(name.local_name(), old_value, new_value, name.namespace_(), (steps & RustFFI::ATTRIBUTE_CHANGE_VALUE_IS_UNCHANGED) ? Element::AttributeValueChanged::No : Element::AttributeValueChanged::Yes);
+    else if (steps & RustFFI::ATTRIBUTE_CHANGE_TELL_STYLE_ENGINE)
+        element.tell_style_engine_of_attribute_change(name.local_name(), old_value, new_value, name.namespace_());
 }
 
+void RustAttributeHooks::synchronize_style_attribute(Node* node)
+{
+    static_cast<Element&>(*node).synchronize_style_attribute();
+}
+
+// https://dom.spec.whatwg.org/#concept-element-attributes-get-by-name
+Optional<size_t> Element::find_attribute_index(Utf16FlyString const& qualified_name) const
+{
+    auto index = RustFFI::rust_dom_get_an_attribute_by_name(this, qualified_name.raw_identity());
+    if (index < 0)
+        return {};
+    return static_cast<size_t>(index);
+}
+
+// https://dom.spec.whatwg.org/#concept-element-attributes-get-by-namespace
 Optional<size_t> Element::find_attribute_index_ns(Optional<Utf16FlyString> const& namespace_, Utf16FlyString const& local_name) const
 {
-    Optional<Utf16FlyString> normalized_namespace;
-    if (namespace_ != Utf16FlyString {})
-        normalized_namespace = namespace_;
-
-    synchronize_attribute_ns(normalized_namespace, local_name);
-
-    if (!m_attributes)
+    auto index = RustFFI::rust_dom_get_an_attribute_by_namespace_and_local_name(this, namespace_.has_value() ? namespace_->raw_identity() : 0, local_name.raw_identity());
+    if (index < 0)
         return {};
-
-    for (size_t index = 0; index < m_attributes->size(); ++index) {
-        auto const& attribute = m_attributes->at(index);
-        if (attribute.name.namespace_() == normalized_namespace && attribute.name.local_name() == local_name)
-            return index;
-    }
-    return {};
+    return static_cast<size_t>(index);
 }
 
 void Element::visit_edges(Cell::Visitor& visitor)
@@ -485,7 +464,6 @@ void Element::visit_edges(Cell::Visitor& visitor)
     Animatable::visit_edges(visitor);
 
     visitor.visit(m_inline_style);
-    visitor.visit(m_shadow_root);
 }
 
 size_t Element::external_memory_size() const
@@ -493,11 +471,11 @@ size_t Element::external_memory_size() const
     auto size = Base::external_memory_size();
     if (m_inline_declarations)
         size = JS::saturating_add_external_memory_size(size, CSS::Parser::ValueParserFFI::rust_declaration_block_external_memory_size(m_inline_declarations));
-    if (!m_attributes)
+    if (!m_element_core.attributes.memory())
         return size;
 
-    size = JS::saturating_add_external_memory_size(size, sizeof(AttributeList) + m_attributes->capacity() * sizeof(Attribute));
-    for (auto const& attribute : m_attributes->span())
+    size = JS::saturating_add_external_memory_size(size, m_element_core.attributes.allocation_size());
+    for (auto const& attribute : m_element_core.attributes.span())
         size = JS::saturating_add_external_memory_size(size, JS::utf16_string_external_memory_size(attribute.value));
     return size;
 }
@@ -506,7 +484,7 @@ size_t Element::external_memory_size() const
 Optional<Utf16String> Element::get_attribute(Utf16FlyString const& name) const
 {
     auto index = find_attribute_index(name);
-    return index.has_value() ? Optional<Utf16String> { m_attributes->at(*index).value } : Optional<Utf16String> {};
+    return index.has_value() ? Optional<Utf16String> { m_element_core.attributes.at(*index).value } : Optional<Utf16String> {};
 }
 
 // https://dom.spec.whatwg.org/#dom-element-getattributens
@@ -520,7 +498,7 @@ Optional<Utf16String> Element::get_attribute_ns(Optional<Utf16FlyString> const& 
         return {};
 
     // 3. Return attr’s value.
-    return m_attributes->at(*index).value;
+    return m_element_core.attributes.at(*index).value;
 }
 
 // https://dom.spec.whatwg.org/#concept-element-attributes-get-value
@@ -534,7 +512,7 @@ Utf16String Element::get_attribute_value(Utf16FlyString const& local_name, Optio
         return {};
 
     // 3. Return attr’s value.
-    return m_attributes->at(*index).value;
+    return m_element_core.attributes.at(*index).value;
 }
 
 // https://html.spec.whatwg.org/multipage/semantics.html#get-an-element's-target
@@ -907,28 +885,6 @@ GC::Ptr<Attr> Element::get_attribute_node_ns(Optional<Utf16FlyString> const& nam
     return const_cast<Element&>(*this).attributes()->get_attribute_ns(namespace_, name);
 }
 
-void Element::set_attribute(FlyString qualified_name, Utf16String const& verified_value)
-{
-    auto utf16_qualified_name = Utf16FlyString::from_fly_string(qualified_name);
-    // Let attribute be the first attribute in this’s attribute list whose qualified name is qualifiedName, and null otherwise.
-    auto index = find_attribute_index(utf16_qualified_name);
-
-    // If attribute is non-null, then change attribute to verifiedValue and return.
-    if (index.has_value()) {
-        auto& attribute = m_attributes->at(*index);
-        auto old_value = move(attribute.value);
-        attribute.value = verified_value;
-        auto name = attribute.name;
-        auto new_value = attribute.value;
-        handle_attribute_changes(move(name), move(old_value), move(new_value));
-        return;
-    }
-
-    // Set attribute to a new attribute whose local name is qualifiedName, value is verifiedValue,
-    // and node document is this’s node document.
-    append_attribute(QualifiedName { utf16_qualified_name, {}, {} }, verified_value);
-}
-
 // https://dom.spec.whatwg.org/#valid-namespace-prefix
 bool is_valid_namespace_prefix(Utf16View prefix)
 {
@@ -1076,45 +1032,18 @@ void Element::append_attribute(Attr& attribute)
     attributes()->append_attribute(GC::Ref { attribute });
 }
 
+// https://dom.spec.whatwg.org/#concept-element-attributes-append
 void Element::append_attribute(QualifiedName name, Utf16String value)
 {
-    auto old_value = Optional<Utf16String> {};
-    append_to_attribute_list(move(name), move(value));
-    auto& attribute = m_attributes->last();
-    auto attribute_name = attribute.name;
-    auto new_value = attribute.value;
-    handle_attribute_changes(move(attribute_name), move(old_value), move(new_value));
+    RustFFI::rust_dom_append_an_attribute(this, const_cast<QualifiedName::Impl*>(name.identity()), move(value).into_raw());
 }
 
+// https://dom.spec.whatwg.org/#concept-element-attributes-change
 void Element::change_attribute_value(GC::Ref<Attr> attribute_node, Utf16String value)
 {
     auto index = find_attribute_index_ns(attribute_node->namespace_uri(), attribute_node->local_name());
     VERIFY(index.has_value());
-    auto& attribute = m_attributes->at(*index);
-    auto old_value = move(attribute.value);
-    attribute.value = move(value);
-    auto name = attribute.name;
-    auto new_value = attribute.value;
-    handle_attribute_changes(move(name), move(old_value), move(new_value));
-}
-
-// https://dom.spec.whatwg.org/#handle-attribute-changes
-void Element::handle_attribute_changes(QualifiedName name, Optional<Utf16String> old_value, Optional<Utf16String> new_value)
-{
-    // NB: Mutations during a recorded editing command must go through the Editing proxy functions.
-    if (auto history = document().editing_history_if_exists())
-        history->notify_dom_mutation();
-
-    // 1. Queue a mutation record of "attributes" for element with attribute’s local name, attribute’s namespace, oldValue, « », « », null, and null.
-    queue_mutation_record(MutationType::attributes, name.local_name(), name.namespace_(), old_value, {}, {}, nullptr, nullptr);
-
-    // 2. If element is custom, then enqueue a custom element callback reaction with element, callback name "attributeChangedCallback",
-    //    and « attribute’s local name, oldValue, newValue, attribute’s namespace ».
-    if (is_custom())
-        enqueue_an_attribute_changed_callback_reaction(name.local_name(), old_value, new_value, name.namespace_());
-
-    // 3. Run the attribute change steps with element, attribute’s local name, oldValue, newValue, and attribute’s namespace.
-    run_attribute_change_steps(name.local_name(), old_value, new_value, name.namespace_());
+    RustFFI::rust_dom_change_an_attribute(this, *index, move(value).into_raw());
 }
 
 // https://dom.spec.whatwg.org/#concept-element-attributes-set-value
@@ -1125,27 +1054,7 @@ void Element::set_attribute_value(Utf16FlyString const& local_name, Utf16View va
 
 void Element::set_attribute_value(Utf16FlyString const& local_name, Utf16String value, Optional<Utf16FlyString> const& prefix, Optional<Utf16FlyString> const& namespace_)
 {
-    // 1. Let attribute be the result of getting an attribute given namespace, localName, and element.
-    auto index = find_attribute_index_ns(namespace_, local_name);
-
-    // 2. If attribute is null, create an attribute whose namespace is namespace, namespace prefix is prefix, local name
-    //    is localName, value is value, and node document is element’s node document, then append this attribute to element,
-    //    and then return.
-    if (!index.has_value()) {
-        QualifiedName name { local_name, prefix, namespace_ };
-
-        append_attribute(move(name), move(value));
-
-        return;
-    }
-
-    // 3. Change attribute to value.
-    auto& attribute = m_attributes->at(*index);
-    auto old_value = move(attribute.value);
-    attribute.value = move(value);
-    auto name = attribute.name;
-    auto new_value = attribute.value;
-    handle_attribute_changes(move(name), move(old_value), move(new_value));
+    RustFFI::rust_dom_set_an_attribute_value(this, local_name.raw_identity(), move(value).into_raw(), prefix.has_value() ? prefix->raw_identity() : 0, namespace_.has_value() ? namespace_->raw_identity() : 0);
 }
 
 // https://dom.spec.whatwg.org/#dom-element-setattributenode
@@ -1166,33 +1075,20 @@ WebIDL::ExceptionOr<GC::Ptr<Attr>> Element::set_attribute_node_ns(Attr& attr)
 void Element::remove_attribute(Utf16FlyString const& name)
 {
     // The removeAttribute(qualifiedName) method steps are to remove an attribute given qualifiedName and this, and then return undefined.
-    Utf16FlyString const* effective_name = &name;
-    Utf16FlyString lowercase_name;
-    if (namespace_uri() == Namespace::HTML && document().is_html_document()) {
-        lowercase_name = name.to_ascii_lowercase();
-        effective_name = &lowercase_name;
-    }
-
-    if (auto index = find_attribute_index(*effective_name); index.has_value())
-        remove_attribute_at(*index);
+    RustFFI::rust_dom_remove_an_attribute_by_name(this, name.raw_identity());
 }
 
 // https://dom.spec.whatwg.org/#dom-element-removeattributens
 void Element::remove_attribute_ns(Optional<Utf16FlyString> const& namespace_, Utf16FlyString const& name)
 {
     // The removeAttributeNS(namespace, localName) method steps are to remove an attribute given namespace, localName, and this, and then return undefined.
-    if (auto index = find_attribute_index_ns(namespace_, name); index.has_value())
-        remove_attribute_at(*index);
+    RustFFI::rust_dom_remove_an_attribute_by_namespace_and_local_name(this, namespace_.has_value() ? namespace_->raw_identity() : 0, name.raw_identity());
 }
 
+// https://dom.spec.whatwg.org/#concept-element-attributes-remove
 void Element::remove_attribute_at(size_t index)
 {
-    auto name = m_attributes->at(index).name;
-    auto old_value = m_attributes->at(index).value;
-    if (auto* rare_data = element_rare_data(); rare_data && rare_data->attribute_map)
-        rare_data->attribute_map->detach_attribute_node(name, old_value);
-    m_attributes->remove(index);
-    handle_attribute_changes(name, old_value, {});
+    RustFFI::rust_dom_remove_an_attribute(this, index);
 }
 
 // https://dom.spec.whatwg.org/#dom-element-removeattributenode
@@ -1225,36 +1121,8 @@ WebIDL::ExceptionOr<bool> Element::toggle_attribute(Utf16FlyString const& name, 
     if (!is_valid_attribute_local_name(name))
         return WebIDL::InvalidCharacterError::create("Attribute name must not be empty or contain invalid characters"_utf16);
 
-    // 2. If this is in the HTML namespace and its node document is an HTML document, then set qualifiedName to qualifiedName in ASCII lowercase.
-    auto effective_name = name;
-    if (namespace_uri() == Namespace::HTML && document().document_type() == Document::Type::HTML)
-        effective_name = name.to_ascii_lowercase();
-
-    // 3. Let attribute be the first attribute in this’s attribute list whose qualified name is qualifiedName, and null otherwise.
-    auto index = find_attribute_index(effective_name);
-
-    // 4. If attribute is null, then:
-    if (!index.has_value()) {
-        // 1. If force is not given or is true, create an attribute whose local name is qualifiedName, value is the empty
-        //    string, and node document is this’s node document, then append this attribute to this, and then return true.
-        if (!force.has_value() || force.value()) {
-            append_attribute(QualifiedName { effective_name, {}, {} }, {});
-
-            return true;
-        }
-
-        // 2. Return false.
-        return false;
-    }
-
-    // 5. Otherwise, if force is not given or is false, remove an attribute given qualifiedName and this, and then return false.
-    if (!force.has_value() || !force.value()) {
-        remove_attribute_at(*index);
-        return false;
-    }
-
-    // 6. Return true.
-    return true;
+    auto rust_force = !force.has_value() ? RustFFI::ToggleAttributeForce::NotGiven : (*force ? RustFFI::ToggleAttributeForce::True : RustFFI::ToggleAttributeForce::False);
+    return RustFFI::rust_dom_toggle_attribute(this, name.raw_identity(), rust_force);
 }
 
 // https://dom.spec.whatwg.org/#dom-element-getattributenames
@@ -1262,10 +1130,8 @@ Vector<Utf16FlyString> Element::get_attribute_names() const
 {
     // The getAttributeNames() method steps are to return the qualified names of the attributes in this’s attribute list, in order; otherwise a new list.
     synchronize_all_attributes();
-    if (!m_attributes)
-        return {};
     Vector<Utf16FlyString> names;
-    for (auto const& attribute : m_attributes->span())
+    for (auto const& attribute : m_element_core.attributes.span())
         names.append(attribute.name.as_string());
     return names;
 }
@@ -1446,7 +1312,7 @@ void Element::did_publish_presentational_hint_properties(ReadonlySpan<CSS::Style
         m_published_presentational_hint_properties.unchecked_append(property);
 }
 
-void Element::run_attribute_change_steps(Utf16FlyString const& local_name, Optional<Utf16String> const& old_value, Optional<Utf16String> const& value, Optional<Utf16FlyString> const& namespace_)
+void Element::run_attribute_change_steps(Utf16FlyString const& local_name, Optional<Utf16String> const& old_value, Optional<Utf16String> const& value, Optional<Utf16FlyString> const& namespace_, AttributeValueChanged value_changed)
 {
     attribute_changed(local_name, old_value, value, namespace_);
 
@@ -1454,16 +1320,16 @@ void Element::run_attribute_change_steps(Utf16FlyString const& local_name, Optio
     // the names whose change steps are specified elsewhere - and one of them is `style`, whose
     // early return is taken by exactly the CSSOM writes that change it. An attribute a selector
     // tests has to be heard about however it was written.
-    if (old_value != value)
+    if (value_changed == AttributeValueChanged::Yes)
         CSS::record_element_attribute_changed(*this, local_name, namespace_, old_value, value);
 
-    if (old_value != value
+    if (value_changed == AttributeValueChanged::Yes
         && local_name.is_one_of(HTML::AttributeNames::spellcheck, HTML::AttributeNames::readonly, HTML::AttributeNames::disabled, HTML::AttributeNames::type, HTML::AttributeNames::contenteditable)) {
         if (auto* controller = document().spell_check_controller_if_exists())
             controller->did_change_checking_state(*this);
     }
 
-    if (old_value != value) {
+    if (value_changed == AttributeValueChanged::Yes) {
         // An SVG element's parsed attributes are layout input, published under its style node. Published here,
         // after the change steps, rather than from SVGElement's: each SVG element runs its base class's steps before it
         // parses the new value itself.
@@ -1489,11 +1355,18 @@ void Element::run_attribute_change_steps(Utf16FlyString const& local_name, Optio
             if (local_name == HTML::AttributeNames::id || local_name == HTML::AttributeNames::class_)
                 invalidate_content_blocker_style_if_needed(*this);
         }
-        auto html_collection_invalidation_types = document().html_collection_attribute_invalidation_types_for_attribute(local_name, namespace_);
-        if (html_collection_invalidation_types != 0)
-            invalidate_html_collection_caches_in_ancestors_for_attribute_change(html_collection_invalidation_types);
-        bump_dom_tree_version_for_attribute_change();
+        // NB: libweb_rust tells the collections whose filters read the attribute of the change, and bumps the DOM tree
+        //     version, as the hook that runs these steps returns (see Rust/src/dom/attributes.rs).
     }
+}
+
+// NB: What run_attribute_change_steps() tells the style engine of a change to an attribute that no attribute change
+//     steps act on, which libweb_rust has the hook that handles attribute changes run alone.
+void Element::tell_style_engine_of_attribute_change(Utf16FlyString const& local_name, Optional<Utf16String> const& old_value, Optional<Utf16String> const& value, Optional<Utf16FlyString> const& namespace_)
+{
+    CSS::record_element_attribute_changed(*this, local_name, namespace_, old_value, value);
+    if (!document().suppresses_attribute_style_invalidation())
+        CSS::Invalidation::invalidate_style_after_attribute_change(*this, local_name, old_value, value);
 }
 
 // https://drafts.csswg.org/css-overflow-3/#overflow-propagation
@@ -2029,15 +1902,15 @@ static void for_each_inclusive_descendant_element_in_flat_tree(Element& root, Ca
         auto* element = as_if<Element>(node);
         if (!element)
             return TraversalDecision::Continue;
-        if (element != &root && element->assigned_slot_internal())
+        if (element != &root && element->has_assigned_slot())
             return TraversalDecision::SkipChildrenAndContinue;
         auto decision = callback(*element);
         if (decision != TraversalDecision::Continue)
             return decision;
         if (auto* slot = as_if<HTML::HTMLSlotElement>(*element)) {
             for (auto const& assigned_node : slot->assigned_nodes_internal()) {
-                if (auto const* assigned_element = assigned_node.get_pointer<GC::Ref<Element>>())
-                    for_each_inclusive_descendant_element_in_flat_tree(**assigned_element, callback);
+                if (auto* assigned_element = as_if<Element>(*assigned_node))
+                    for_each_inclusive_descendant_element_in_flat_tree(*assigned_element, callback);
             }
         }
         return TraversalDecision::Continue;
@@ -2122,8 +1995,10 @@ void Element::invalidate_descendant_styles_depending_on_style_container_query()
 GC::Ref<DOMTokenList> Element::class_list()
 {
     auto& rare_data = ensure_element_rare_data();
-    if (!rare_data.class_list)
+    if (!rare_data.class_list) {
         rare_data.class_list = DOMTokenList::create(*this, HTML::AttributeNames::class_);
+        m_element_core.reflection_flags |= RustFFI::ELEMENT_REFLECTION_HAS_CLASS_LIST;
+    }
     return *rare_data.class_list;
 }
 
@@ -2277,7 +2152,7 @@ WebIDL::ExceptionOr<GC::Ref<ShadowRoot>> Element::attach_shadow(ShadowRootOption
 GC::Ptr<ShadowRoot> Element::open_shadow_root() const
 {
     // 1. Let shadow be this’s shadow root.
-    GC::Ptr<ShadowRoot> shadow = m_shadow_root;
+    GC::Ptr<ShadowRoot> shadow = m_element_core.shadow_root;
 
     // 2. If shadow is null or its mode is "closed", then return null.
     if (shadow == nullptr || shadow->mode() == ShadowRootMode::Closed)
@@ -2285,68 +2160,6 @@ GC::Ptr<ShadowRoot> Element::open_shadow_root() const
 
     // 3. Return shadow.
     return shadow;
-}
-
-static bool has_same_type(Element const& element, Element const& other)
-{
-    return element.local_name() == other.local_name() && element.namespace_uri() == other.namespace_uri();
-}
-
-u32 Element::child_index(ChildIndexAmong among) const
-{
-    auto const* parent = this->parent();
-    if (!parent)
-        return 1;
-    auto generation = parent->child_index_generation();
-    auto of_type = among == ChildIndexAmong::SiblingsOfType;
-    auto is_counted = [&](Element const& sibling) { return !of_type || has_same_type(sibling, *this); };
-    auto remembered_index = [&](Element const& sibling) -> u32& {
-        if (sibling.m_parent_child_index_generation != generation) {
-            sibling.m_parent_child_index_generation = generation;
-            sibling.m_child_index = 0;
-            sibling.m_child_index_of_type = 0;
-        }
-        return of_type ? sibling.m_child_index_of_type : sibling.m_child_index;
-    };
-
-    // Walk back to the nearest counted sibling that remembers its index...
-    u32 index = 0;
-    Element const* sibling = nullptr;
-    for (auto const* candidate = this; candidate; candidate = candidate->previous_element_sibling()) {
-        if (!is_counted(*candidate))
-            continue;
-        if (auto known = remembered_index(*candidate)) {
-            if (candidate == this)
-                return known;
-            index = known;
-            sibling = candidate->next_element_sibling();
-            break;
-        }
-    }
-
-    // ...and number the counted siblings from there through this element.
-    for (sibling = sibling ? sibling : parent->first_child_of_type<Element>();; sibling = sibling->next_element_sibling()) {
-        if (!is_counted(*sibling))
-            continue;
-        remembered_index(*sibling) = ++index;
-        if (sibling == this)
-            return index;
-    }
-}
-
-u32 Element::child_index_from_end(ChildIndexAmong among) const
-{
-    auto const* parent = this->parent();
-    if (!parent)
-        return 1;
-    auto const* last = parent->last_child_of_type<Element>();
-    // NB: The walk back to the last sibling of this type is not remembered, so it costs the number of siblings of
-    //     other types that follow it on every call.
-    if (among == ChildIndexAmong::SiblingsOfType) {
-        while (!has_same_type(*last, *this))
-            last = last->previous_element_sibling();
-    }
-    return last->child_index(among) - child_index(among) + 1;
 }
 
 // https://dom.spec.whatwg.org/#dom-element-matches
@@ -2449,43 +2262,43 @@ bool Element::is_document_element() const
 bool Element::is_shadow_host() const
 {
     // An element is a shadow host if its shadow root is non-null.
-    return m_shadow_root != nullptr;
+    return m_element_core.shadow_root != nullptr;
 }
 
 void Element::set_shadow_root(GC::Ptr<ShadowRoot> shadow_root)
 {
-    if (m_shadow_root == shadow_root)
+    if (m_element_core.shadow_root == shadow_root)
         return;
-    if (m_shadow_root) {
-        if (auto count = m_shadow_root->associated_animation_count_in_subtree())
+    if (m_element_core.shadow_root) {
+        if (auto count = m_element_core.shadow_root->associated_animation_count_in_subtree())
             change_associated_animation_count_in_subtree(-static_cast<i32>(count));
         if (is_connected()) {
-            m_shadow_root->detach_remaining_layout_nodes_for_removal();
-            CSS::record_subtree_disconnecting(*m_shadow_root);
+            m_element_core.shadow_root->detach_remaining_layout_nodes_for_removal();
+            CSS::record_subtree_disconnecting(*m_element_core.shadow_root);
         }
-        m_shadow_root->set_host(nullptr);
-        m_shadow_root->set_is_connected(false);
+        m_element_core.shadow_root->set_host(nullptr);
+        m_element_core.shadow_root->set_is_connected(false);
         // NB: We don't need to run the removed steps if the children have already been disconnected (or were never
         //     connected in the first place)
         if (is_connected()) {
-            m_shadow_root->for_each_shadow_including_descendant([&](DOM::Node& descendant) {
-                descendant.removed_from(IsSubtreeRoot::No, m_shadow_root.ptr(), *m_shadow_root);
+            m_element_core.shadow_root->for_each_shadow_including_descendant([&](DOM::Node& descendant) {
+                descendant.removed_from(IsSubtreeRoot::No, m_element_core.shadow_root.ptr(), *m_element_core.shadow_root);
                 return TraversalDecision::Continue;
             });
         }
     }
-    m_shadow_root = move(shadow_root);
-    if (m_shadow_root) {
+    m_element_core.shadow_root = move(shadow_root);
+    if (m_element_core.shadow_root) {
         // NB: Children shouldn't be set on shadow roots until the shadow root is attached to a host so that they
         //     correctly inherit connectedness.
-        VERIFY(!m_shadow_root->has_children());
+        VERIFY(!m_element_core.shadow_root->has_children());
 
-        m_shadow_root->set_host(this);
-        m_shadow_root->set_is_connected(is_connected());
+        m_element_core.shadow_root->set_host(this);
+        m_element_core.shadow_root->set_is_connected(is_connected());
         // A root attached to a connected host takes its StyleNodeID now rather than when a child
         // first needs it, so that a root that stays empty is named too.
-        CSS::record_shadow_root_connected(*m_shadow_root);
-        if (auto count = m_shadow_root->associated_animation_count_in_subtree())
+        CSS::record_shadow_root_connected(*m_element_core.shadow_root);
+        if (auto count = m_element_core.shadow_root->associated_animation_count_in_subtree())
             change_associated_animation_count_in_subtree(count);
     }
     set_needs_layout_tree_update(true, SetNeedsLayoutTreeUpdateReason::ElementSetShadowRoot);
@@ -2588,24 +2401,22 @@ void Element::did_update_inline_style()
     VERIFY(can_defer_inline_style_attribute_update());
     VERIFY(m_inline_style);
 
-    bool had_style_attribute = m_style_attribute_is_dirty;
+    bool had_style_attribute = m_element_core.style_attribute_is_dirty;
     Optional<Utf16String> old_value;
-    if (m_attributes) {
-        for (auto const& attribute : m_attributes->span()) {
-            if (!attribute.name.namespace_().has_value() && attribute.name.local_name() == HTML::AttributeNames::style) {
-                had_style_attribute = true;
-                old_value = attribute.value;
-                break;
-            }
+    for (auto const& attribute : m_element_core.attributes.span()) {
+        if (!attribute.name.namespace_().has_value() && attribute.name.local_name() == HTML::AttributeNames::style) {
+            had_style_attribute = true;
+            old_value = attribute.value;
+            break;
         }
     }
 
     if (auto history = document().editing_history_if_exists())
         history->notify_dom_mutation();
 
-    if (!m_style_attribute_is_dirty)
+    if (!m_element_core.style_attribute_is_dirty)
         document().mark_style_attribute_dirty(*this);
-    m_style_attribute_is_dirty = true;
+    m_element_core.style_attribute_is_dirty = true;
     // The style attribute is appended when it is next synchronized, but a selector query may skip this subtree before.
     add_to_subtree_name_filter(name_filter_bit(HTML::AttributeNames::style));
     queue_mutation_record(MutationType::attributes, HTML::AttributeNames::style, {}, old_value, {}, {}, nullptr, nullptr);
@@ -2617,38 +2428,27 @@ void Element::did_update_inline_style()
 
 void Element::bump_dom_tree_version_for_attribute_change()
 {
-    auto version_before = dom_tree_version();
-    bump_dom_tree_version();
-    document().keep_element_tree_positions_across_attribute_change(version_before);
+    RustFFI::rust_dom_bump_dom_tree_version_for_attribute_change(this);
 }
 
 void Element::synchronize_style_attribute() const
 {
-    if (!m_style_attribute_is_dirty)
+    if (!m_element_core.style_attribute_is_dirty)
         return;
 
     auto& element = const_cast<Element&>(*this);
-    element.m_style_attribute_is_dirty = false;
+    element.m_element_core.style_attribute_is_dirty = false;
 
     Optional<Utf16String> old_value;
-    Optional<size_t> style_attribute_index;
-    if (element.m_attributes) {
-        for (size_t index = 0; index < element.m_attributes->size(); ++index) {
-            auto const& attribute = element.m_attributes->at(index);
-            if (!attribute.name.namespace_().has_value() && attribute.name.local_name() == HTML::AttributeNames::style) {
-                old_value = attribute.value;
-                style_attribute_index = index;
-                break;
-            }
+    for (auto const& attribute : element.m_element_core.attributes.span()) {
+        if (!attribute.name.namespace_().has_value() && attribute.name.local_name() == HTML::AttributeNames::style) {
+            old_value = attribute.value;
+            break;
         }
     }
 
     auto new_value = element.m_inline_style->serialized();
-    if (style_attribute_index.has_value()) {
-        element.m_attributes->at(*style_attribute_index).value = new_value;
-    } else {
-        element.append_to_attribute_list(QualifiedName { HTML::AttributeNames::style, {}, {} }, new_value);
-    }
+    RustFFI::rust_dom_write_attribute_value_without_change_steps(&element, HTML::AttributeNames::style.raw_identity(), Utf16String { new_value }.into_raw());
 
     CSS::record_element_attribute_changed(element, HTML::AttributeNames::style, {}, old_value, new_value);
 }
@@ -2893,7 +2693,7 @@ void Element::inserted()
     }
 
     if (is_connected()) {
-        if (m_style_attribute_is_dirty)
+        if (m_element_core.style_attribute_is_dirty)
             document().mark_style_attribute_dirty(*this);
         // The MathML and SVG user-agent sheets decide only for elements in their own namespaces, so
         // the first such element to connect is what brings them into the document's user-agent
@@ -2903,19 +2703,19 @@ void Element::inserted()
             document().set_needs_mathml_and_svg_user_agent_style_sheets();
         if (has_auto_directionality())
             document().set_has_element_with_auto_directionality();
-        if (m_id.has_value())
+        if (m_element_core.id.has_value())
             document().element_with_id_was_added({}, *this);
         if (m_has_name)
             document().element_with_name_was_added({}, *this);
-        if (m_id.has_value() || !m_classes.is_empty())
+        if (m_element_core.id.has_value() || !m_element_core.classes.is_empty())
             invalidate_content_blocker_style_if_needed(*this);
     }
 
     play_or_cancel_animations_after_display_property_change();
 
     // A shadow root's counter style names pass on to the scope its host is in, which a move of the host can change.
-    if (m_shadow_root)
-        document().note_counter_style_scope_to_settle(*m_shadow_root);
+    if (m_element_core.shadow_root)
+        document().note_counter_style_scope_to_settle(*m_element_core.shadow_root);
 }
 
 void Element::removed_from(IsSubtreeRoot is_subtree_root, Node* old_ancestor, Node& old_root)
@@ -2927,11 +2727,8 @@ void Element::removed_from(IsSubtreeRoot is_subtree_root, Node* old_ancestor, No
     if (old_root.is_connected() && document().is_render_blocking_element(*this))
         unblock_rendering();
 
-    if (m_id.has_value() && is<ShadowRoot>(old_root))
-        static_cast<ShadowRoot&>(old_root).element_by_id().remove(*m_id, *this);
-
     if (old_root.is_connected()) {
-        if (m_id.has_value())
+        if (m_element_core.id.has_value())
             document().element_with_id_was_removed({}, *this);
         if (m_has_name)
             document().element_with_name_was_removed({}, *this);
@@ -2959,8 +2756,8 @@ void Element::removed_from(IsSubtreeRoot is_subtree_root, Node* old_ancestor, No
     clear_custom_highlight_styles();
 
     // A shadow root's counter style names pass on to the scope its host is in, which a move of the host can change.
-    if (m_shadow_root)
-        document().note_counter_style_scope_to_settle(*m_shadow_root);
+    if (m_element_core.shadow_root)
+        document().note_counter_style_scope_to_settle(*m_element_core.shadow_root);
 }
 
 void Element::unregister_anchor_names_before_leaving_tree_scope(Badge<Node>, Node& tree_root)
@@ -2991,8 +2788,8 @@ void Element::moved_from(IsSubtreeRoot is_subtree_root, GC::Ptr<Node> old_ancest
         HTML::FormAssociatedElement::reposition_associated_elements_after_move({}, *this);
 
     // A shadow root's counter style names pass on to the scope its host is in, which a move of the host can change.
-    if (m_shadow_root)
-        document().note_counter_style_scope_to_settle(*m_shadow_root);
+    if (m_element_core.shadow_root)
+        document().note_counter_style_scope_to_settle(*m_element_core.shadow_root);
 }
 
 void Element::children_changed(ChildrenChangedMetadata const& metadata)
@@ -3026,22 +2823,22 @@ void Element::record_style_environment_change()
 
 void Element::update_hover_link()
 {
-    if (m_style_node_id == 0)
+    if (m_core.style_node_id == 0)
         return;
     Optional<Utf16String> href;
     if (created_hyperlink())
         href = attribute(HTML::AttributeNames::href);
-    document().hover_link_reporter().set_link(m_style_node_id.value(), move(href));
+    document().hover_link_reporter().set_link(m_core.style_node_id.value(), move(href));
 }
 
 void Element::set_style_node_id(CSS::StyleNodeID style_node_id)
 {
-    if (m_style_node_id == style_node_id)
+    if (m_core.style_node_id == style_node_id)
         return;
     m_published_presentational_hint_properties.clear();
     forget_published_effect_descriptions();
-    auto old_style_node_id = m_style_node_id;
-    m_style_node_id = style_node_id;
+    auto old_style_node_id = m_core.style_node_id;
+    m_core.style_node_id = style_node_id;
     Layout::Node::dom_node_style_node_changed(*this, old_style_node_id);
     if (auto* rare_data = element_rare_data()) {
         if (rare_data->implicit_anchor_element)
@@ -3960,7 +3757,7 @@ WebIDL::ExceptionOr<void> Element::insert_adjacent_html(String const& position, 
 void Element::request_fullscreen(GC::Ptr<WebIDL::Promise> promise, FullscreenRequester fullscreen_requester, Fullscreen::RequestType request_type)
 {
     // 1. Let pendingDoc be this’s node document.
-    GC::Ptr<Document> pending_doc = m_document;
+    GC::Ptr<Document> pending_doc = document();
 
     // 3. If pendingDoc is not fully active, then reject promise with a TypeError exception and return promise.
     if (!pending_doc->is_fully_active()) {
@@ -4070,7 +3867,7 @@ bool Element::is_element_ready_for_fullscreen() const
         return false;
 
     // * element’s node document is allowed to use the "fullscreen" feature.
-    if (!m_document->is_allowed_to_use_feature(PolicyControlledFeature::Fullscreen))
+    if (!document().is_allowed_to_use_feature(PolicyControlledFeature::Fullscreen))
         return false;
 
     // * element namespace is not the HTML namespace or element’s popover visibility state is hidden.
@@ -4929,13 +4726,18 @@ void Element::set_custom_element_definition(GC::Ptr<HTML::CustomElementDefinitio
         ensure_element_rare_data().custom_element_definition = definition;
     }
 
+    // NB: A form-associated custom element runs the tree steps and attribute change steps of a form-associated
+    //     element, which libweb_rust otherwise skips for some elements (see Rust/src/dom/steps.rs and
+    //     Rust/src/dom/attributes.rs).
+    set_element_core_flag(RustFFI::ELEMENT_IS_FORM_ASSOCIATED_CUSTOM, is_form_associated);
+
     if (was_form_associated != is_form_associated)
         document().bump_form_controls_version();
 }
 
 GC::Ptr<HTML::CustomElementRegistry> Element::custom_element_registry() const
 {
-    if (m_uses_document_global_custom_element_registry)
+    if (has_element_core_flag(RustFFI::ELEMENT_USES_DOCUMENT_GLOBAL_CUSTOM_ELEMENT_REGISTRY))
         return document().effective_global_custom_element_registry();
     auto const* rare_data = element_rare_data();
     return rare_data ? rare_data->custom_element_registry : nullptr;
@@ -4944,13 +4746,13 @@ GC::Ptr<HTML::CustomElementRegistry> Element::custom_element_registry() const
 void Element::set_custom_element_registry(GC::Ptr<HTML::CustomElementRegistry> registry)
 {
     if (HTML::is_a_global_custom_element_registry(registry) && registry == document().custom_element_registry()) {
-        m_uses_document_global_custom_element_registry = true;
+        set_element_core_flag(RustFFI::ELEMENT_USES_DOCUMENT_GLOBAL_CUSTOM_ELEMENT_REGISTRY, true);
         if (auto* rare_data = element_rare_data())
             rare_data->custom_element_registry = nullptr;
         return;
     }
 
-    m_uses_document_global_custom_element_registry = false;
+    set_element_core_flag(RustFFI::ELEMENT_USES_DOCUMENT_GLOBAL_CUSTOM_ELEMENT_REGISTRY, false);
     if (!registry) {
         if (auto* rare_data = element_rare_data())
             rare_data->custom_element_registry = nullptr;
@@ -5052,6 +4854,7 @@ void Element::set_custom_element_state(CustomElementState state)
     // from a value the element never held.
     auto was_defined = is_defined();
     m_custom_element_state = state;
+    set_element_core_flag(RustFFI::ELEMENT_IS_CUSTOM, state == CustomElementState::Custom);
     if (was_defined == is_defined())
         return;
 
@@ -5079,59 +4882,31 @@ void Element::setup_custom_element_from_constructor(HTML::CustomElementDefinitio
 
 void Element::set_prefix(Optional<Utf16FlyString> value)
 {
-    m_qualified_name.set_prefix(move(value));
-}
-
-// https://dom.spec.whatwg.org/#locate-a-namespace-prefix
-Optional<Utf16String> Element::locate_a_namespace_prefix(Optional<Utf16View> namespace_) const
-{
-    // 1. If element’s namespace is namespace and its namespace prefix is non-null, then return its namespace prefix.
-    if (this->namespace_uri().has_value() && namespace_.has_value() && this->namespace_uri()->view() == *namespace_ && this->prefix().has_value())
-        return this->prefix()->to_utf16_string();
-
-    // 2. If element has an attribute whose namespace prefix is "xmlns" and value is namespace, then return element’s first such attribute’s local name.
-    if (namespace_.has_value()) {
-        Optional<Utf16String> matching_prefix;
-        for_each_attribute([&](QualifiedName name, Utf16String value) {
-            if (!matching_prefix.has_value() && name.prefix() == u"xmlns"sv && value == *namespace_)
-                matching_prefix = name.local_name().to_utf16_string();
-        });
-        if (matching_prefix.has_value())
-            return matching_prefix;
-    }
-
-    // 3. If element’s parent element is not null, then return the result of running locate a namespace prefix on that element using namespace.
-    if (auto parent = this->parent_element())
-        return parent->locate_a_namespace_prefix(namespace_);
-
-    // 4. Return null
-    return {};
+    m_element_core.qualified_name.set_prefix(move(value));
 }
 
 void Element::move_attribute_nodes_to_document(Badge<Document>, Document& document)
 {
-    if (auto* rare_data = element_rare_data(); rare_data && rare_data->attribute_map)
-        rare_data->attribute_map->move_attribute_nodes_to_document({}, document);
+    if (auto* attribute_map = m_element_core.attributes.attribute_map_slot())
+        (*attribute_map)->move_attribute_nodes_to_document({}, document);
 }
 
 void Element::for_each_attribute(Function<void(Attr const&)> callback) const
 {
     synchronize_all_attributes();
-    if (!m_attributes)
+    if (m_element_core.attributes.is_empty())
         return;
     auto attribute_map = attributes();
-    for (size_t i = 0; i < m_attributes->size(); ++i)
+    for (size_t i = 0; i < m_element_core.attributes.size(); ++i)
         callback(*attribute_map->item(i));
 }
 
 void Element::for_each_attribute(Function<void(Utf16FlyString, Utf16String)> callback) const
 {
     synchronize_all_attributes();
-    if (!m_attributes)
-        return;
-    for (size_t index = 0; index < m_attributes->size(); ++index) {
-        auto name = m_attributes->at(index).name.as_string();
-        auto value = m_attributes->at(index).value;
+    for (size_t index = 0; index < m_element_core.attributes.size(); ++index) {
+        auto name = m_element_core.attributes.at(index).name.as_string();
+        auto value = m_element_core.attributes.at(index).value;
         callback(move(name), move(value));
     }
 }
@@ -5139,11 +4914,9 @@ void Element::for_each_attribute(Function<void(Utf16FlyString, Utf16String)> cal
 void Element::for_each_attribute(Function<void(QualifiedName, Utf16String)> callback) const
 {
     synchronize_all_attributes();
-    if (!m_attributes)
-        return;
-    for (size_t index = 0; index < m_attributes->size(); ++index) {
-        auto name = m_attributes->at(index).name;
-        auto value = m_attributes->at(index).value;
+    for (size_t index = 0; index < m_element_core.attributes.size(); ++index) {
+        auto name = m_element_core.attributes.at(index).name;
+        auto value = m_element_core.attributes.at(index).value;
         callback(move(name), move(value));
     }
 }
@@ -5183,21 +4956,19 @@ Layout::NodeWithStyle const* Element::unsafe_layout_node(Layout::BegunRead const
 bool Element::has_attributes() const
 {
     synchronize_all_attributes();
-    return m_attributes && !m_attributes->is_empty();
+    return !m_element_core.attributes.is_empty();
 }
 
 size_t Element::attribute_list_size() const
 {
     synchronize_all_attributes();
-    return m_attributes ? m_attributes->size() : 0;
+    return m_element_core.attributes.size();
 }
 
 ReadonlySpan<Element::Attribute> Element::attribute_list() const
 {
     synchronize_all_attributes();
-    if (!m_attributes)
-        return {};
-    return m_attributes->span();
+    return m_element_core.attributes.span();
 }
 
 CSS::ComputedStyleRecordView Element::computed_style(Optional<CSS::PseudoElement> pseudo_element_type) const
@@ -5439,6 +5210,7 @@ SyntheticPseudoElement& Element::ensure_synthetic_pseudo_element(CSS::PseudoElem
     VERIFY(CSS::is_synthetic_pseudo_element(type));
 
     if (!pseudo_element_data->get(type).has_value()) {
+        const_cast<Element&>(*this).set_element_core_flag(RustFFI::ELEMENT_MAY_HAVE_SYNTHETIC_PSEUDO_ELEMENTS, true);
         if (is_pseudo_element_root(type))
             pseudo_element_data->set(type, heap().allocate<SyntheticPseudoElementTreeNode>(type, const_cast<Element&>(*this)));
         else
@@ -6299,7 +6071,7 @@ Element::Directionality Element::parent_directionality() const
 }
 
 // https://dom.spec.whatwg.org/#concept-element-attributes-change-ext
-void Element::attribute_changed(Utf16FlyString const& local_name, Optional<Utf16String> const& old_value, Optional<Utf16String> const& value, Optional<Utf16FlyString> const& namespace_)
+void Element::attribute_changed(Utf16FlyString const& local_name, Optional<Utf16String> const&, Optional<Utf16String> const& value, Optional<Utf16FlyString> const& namespace_)
 {
     // AD-HOC: Everything below requires that there is no namespace, so return early if there is one.
     //         `xml:lang` is the one exception: it is the element's language exactly as a bare `lang`
@@ -6316,58 +6088,23 @@ void Element::attribute_changed(Utf16FlyString const& local_name, Optional<Utf16
     if (local_name == HTML::AttributeNames::blocking && document().is_render_blocking_element(*this) && !is_potentially_render_blocking())
         unblock_rendering();
 
-    // https://dom.spec.whatwg.org/#ref-for-concept-element-attributes-change-ext①
-    // 1. If localName is slot and namespace is null, then:
-    if (local_name == HTML::AttributeNames::slot) {
-        // 1. If value is oldValue, then return.
-        if (value == old_value)
-            return;
-
-        // 2. If value is null and oldValue is the empty string, then return.
-        if (!value.has_value() && old_value == Utf16String {})
-            return;
-
-        // 3. If value is the empty string and oldValue is null, then return.
-        if (value == Utf16String {} && !old_value.has_value())
-            return;
-
-        // AD-HOC: Assigned nodes are recomputed lazily.
-        if (auto assigned_slot = assigned_slot_internal())
-            assigned_slot->assign_slottables_if_needed();
-
-        // 4. If value is null or the empty string, then set element’s name to the empty string.
-        if (!value.has_value() || value->is_empty())
-            set_slottable_name({});
-        // 5. Otherwise, set element’s name to value.
-        else
-            set_slottable_name(*value);
-
-        // 6. If element is assigned, then run assign slottables for element’s assigned slot.
-        if (auto assigned_slot = assigned_slot_internal())
-            assign_slottables(*assigned_slot);
-
-        // 7. Run assign a slot for element.
-        assign_a_slot(GC::Ref { *this });
-        return;
-    }
-
     auto value_or_empty = value.has_value() ? value->utf16_view() : u""sv;
 
     if (local_name == HTML::AttributeNames::id) {
         // StyleEngine keys local features by interned atom, so capture the old side before the
         // element's own copy is replaced.
-        auto old_id = m_id;
+        auto old_id = m_element_core.id;
 
         if (value_or_empty.is_empty())
-            m_id = {};
+            m_element_core.id = {};
         else
-            m_id = Utf16FlyString::from_utf16(value_or_empty);
+            m_element_core.id = Utf16FlyString::from_utf16(value_or_empty);
 
         // Setting the id an element already has moves nothing that is keyed by it.
-        if (m_id != old_id) {
+        if (m_element_core.id != old_id) {
             if (is_connected())
                 document().element_id_changed({}, *this, old_id);
-            CSS::record_element_id_changed(*this, m_id);
+            CSS::record_element_id_changed(*this, m_element_core.id);
         }
     } else if (local_name == HTML::AttributeNames::name) {
         m_has_name = !value_or_empty.is_empty();
@@ -6382,25 +6119,17 @@ void Element::attribute_changed(Utf16FlyString const& local_name, Optional<Utf16
     } else if (local_name == HTML::AttributeNames::class_) {
         // Elements without a StyleEngine identity have no feature state to update. Avoid moving
         // their class list out just for record_element_class_list_changed() to reject the update.
-        Optional<Vector<Utf16FlyString, 1>> old_style_engine_classes;
+        Optional<ClassNames> old_style_engine_classes;
         if (style_node_id().value() != 0)
-            old_style_engine_classes = move(m_classes);
+            old_style_engine_classes = move(m_element_core.classes);
 
-        if (value_or_empty.is_empty()) {
-            m_classes.clear();
-        } else {
-            m_classes.clear();
-            for_each_ascii_whitespace_separated_token(value_or_empty, [&](auto new_class) {
-                m_classes.append(Utf16FlyString::from_utf16(new_class));
-                add_to_subtree_name_filter(name_filter_bit(m_classes.last()));
-                return IterationDecision::Continue;
-            });
-        }
+        // NB: libweb_rust parses the classes, see Rust/src/dom/attributes.rs.
+        RustFFI::rust_dom_set_classes(this, value.has_value() ? value->raw_identity() : 0, !value.has_value());
         if (auto* rare_data = element_rare_data(); rare_data && rare_data->class_list)
             rare_data->class_list->associated_attribute_changed(value);
 
         if (old_style_engine_classes.has_value())
-            CSS::record_element_class_list_changed(*this, *old_style_engine_classes, m_classes);
+            CSS::record_element_class_list_changed(*this, old_style_engine_classes->span());
         else if (is_connected())
             CSS::record_waiting_element_classes_changed(*this);
     } else if (local_name == HTML::AttributeNames::style) {
@@ -6590,14 +6319,6 @@ CSS::StyleScope& Element::document_or_shadow_root_style_scope()
         return static_cast<DOM::ShadowRoot&>(root_node).style_scope();
 
     return document().style_scope();
-}
-
-ElementByIdMap& Element::document_or_shadow_root_element_by_id_map()
-{
-    auto& root_node = root();
-    if (is<ShadowRoot>(root_node))
-        return static_cast<ShadowRoot&>(root_node).element_by_id();
-    return document().element_by_id();
 }
 
 // https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#dom-element-gethtml
@@ -6891,9 +6612,11 @@ bool Element::has_pointer_capture(WebIDL::Long pointer_id) const
 
 GC::Ptr<NamedNodeMap> Element::attributes()
 {
-    auto& attribute_map = ensure_element_rare_data().attribute_map;
-    if (!attribute_map)
-        attribute_map = NamedNodeMap::create(*this);
+    if (auto* attribute_map = m_element_core.attributes.attribute_map_slot())
+        return *attribute_map;
+    auto attribute_map = NamedNodeMap::create(*this);
+    // NB: The element keeps its map in its attribute list, see Rust/src/dom/attr.rs.
+    *reinterpret_cast<GC::Member<NamedNodeMap>*>(RustFFI::rust_dom_element_ensure_attribute_map_slot(this)) = attribute_map;
     return attribute_map;
 }
 
@@ -6908,7 +6631,7 @@ Utf16FlyString const& Element::html_uppercased_qualified_name() const
     // This is allowed by the spec: "User agents could optimize qualified name and HTML-uppercased qualified name by storing them in internal slots."
     if (namespace_uri() != Namespace::HTML || document().document_type() != Document::Type::HTML)
         return qualified_name();
-    return m_qualified_name.ascii_uppercased_as_string();
+    return m_element_core.qualified_name.ascii_uppercased_as_string();
 }
 
 void Element::play_or_cancel_animations_after_display_property_change()
@@ -7395,18 +7118,27 @@ WebIDL::ExceptionOr<void> insert_adjacent_html(DOM::Element& element, Utf16Strin
     return element.insert_adjacent_html(position.to_utf8(), compliant_string.to_utf8_but_should_be_ported_to_utf16(), trusted_options);
 }
 
+// https://dom.spec.whatwg.org/#dom-element-setattribute
 WebIDL::ExceptionOr<void> set_attribute(DOM::Element& element, Utf16String const& qualified_name, Variant<GC::Ref<TrustedTypes::TrustedHTML>, GC::Ref<TrustedTypes::TrustedScript>, GC::Ref<TrustedTypes::TrustedScriptURL>, Utf16String> const& value)
 {
-    auto utf16_qualified_name = Utf16FlyString::from_utf16(qualified_name.utf16_view());
-    auto qualified_name_string = qualified_name;
-    if (!DOM::is_valid_attribute_local_name(qualified_name_string.utf16_view()))
+    // 1. If qualifiedName is not a valid attribute local name, then throw an "InvalidCharacterError" DOMException.
+    if (!DOM::is_valid_attribute_local_name(qualified_name.utf16_view()))
         return WebIDL::InvalidCharacterError::create("Attribute name must not be empty or contain invalid characters"_utf16);
 
-    if (element.namespace_uri() == Namespace::HTML && element.document().document_type() == DOM::Document::Type::HTML)
-        utf16_qualified_name = utf16_qualified_name.to_ascii_lowercase();
-
-    auto const verified_value = TRY(TrustedTypes::get_trusted_types_compliant_attribute_value(utf16_qualified_name, {}, element, value));
-    element.set_attribute(FlyString { utf16_qualified_name.to_utf16_string().to_utf8() }, verified_value);
+    // NB: libweb_rust runs step 2 and the steps after step 3 (see Rust/src/dom/attributes.rs).
+    // 3. Let verifiedValue be the result of calling get trusted type compliant attribute value with qualifiedName,
+    //    null, this, and value.
+    // OPTIMIZATION: Where Trusted Types do not apply, the verified value is the string given, and the name is not
+    //               needed for it.
+    if (auto const* string = value.get_pointer<Utf16String>(); string && !TrustedTypes::attribute_values_require_trusted_types(element)) {
+        DOM::RustFFI::rust_dom_set_attribute(&element, qualified_name.raw_identity(), Utf16String { *string }.into_raw());
+        return {};
+    }
+    auto lowercase_qualified_name = Utf16FlyString::from_utf16(qualified_name.utf16_view());
+    if (element.namespace_uri() == Namespace::HTML && element.document().is_html_document())
+        lowercase_qualified_name = lowercase_qualified_name.to_ascii_lowercase();
+    auto verified_value = TRY(TrustedTypes::get_trusted_types_compliant_attribute_value(lowercase_qualified_name, {}, element, value));
+    DOM::RustFFI::rust_dom_set_attribute(&element, lowercase_qualified_name.raw_identity(), move(verified_value).into_raw());
     return {};
 }
 

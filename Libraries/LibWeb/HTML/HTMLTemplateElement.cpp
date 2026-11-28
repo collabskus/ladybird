@@ -10,10 +10,8 @@
 
 namespace Web::HTML {
 
-GC_DEFINE_ALLOCATOR(HTMLTemplateElement);
-
-HTMLTemplateElement::HTMLTemplateElement(DOM::Document& document, DOM::QualifiedName qualified_name)
-    : HTMLElement(document, move(qualified_name))
+HTMLTemplateElement::HTMLTemplateElement(DOM::RustMadePrefix prefix)
+    : HTMLElement(prefix)
 {
 }
 
@@ -24,7 +22,7 @@ void HTMLTemplateElement::initialize_element()
     // https://html.spec.whatwg.org/multipage/scripting.html#template-contents
     // When a template element is created, the user agent must run the following steps to establish the template contents:
     // 1. Let document be the template element's node document's appropriate template contents owner document.
-    auto document = m_document->appropriate_template_contents_owner_document();
+    auto document = this->document().appropriate_template_contents_owner_document();
 
     // 2. Create a DocumentFragment object whose node document is document and host is the template element.
     auto document_fragment = DOM::DocumentFragment::create(document);

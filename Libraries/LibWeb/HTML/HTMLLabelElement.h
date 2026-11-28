@@ -10,7 +10,7 @@
 
 namespace Web::DOM {
 
-class EventDispatcher;
+struct RustEventHooks;
 
 }
 
@@ -18,7 +18,6 @@ namespace Web::HTML {
 
 class HTMLLabelElement final : public HTMLElement {
     WEB_WRAPPABLE(HTMLLabelElement, HTMLElement);
-    GC_DECLARE_ALLOCATOR(HTMLLabelElement);
 
 public:
     virtual ~HTMLLabelElement() override;
@@ -31,9 +30,9 @@ public:
     virtual void set_being_activated(bool) override;
 
 private:
-    friend class DOM::EventDispatcher;
+    friend struct DOM::RustEventHooks;
 
-    HTMLLabelElement(DOM::Document&, DOM::QualifiedName);
+    explicit HTMLLabelElement(DOM::RustMadePrefix);
 
     virtual bool has_activation_behavior() const override;
     virtual void activation_behavior(DOM::Event const&) override;

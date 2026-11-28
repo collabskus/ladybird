@@ -17,11 +17,12 @@
 #include <AK/Utf16StringBuilder.h>
 #include <AK/Utf16View.h>
 #include <AK/Vector.h>
+#include <LibGC/DeferGC.h>
 #include <LibGC/Weak.h>
 #include <LibWeb/Bindings/Node.h>
 #include <LibWeb/DOM/EventTarget.h>
 #include <LibWeb/DOM/FragmentSerializationMode.h>
-#include <LibWeb/DOM/HTMLCollectionCacheRegistration.h>
+#include <LibWeb/DOM/RustFFI.h>
 #include <LibWeb/DOM/Slottable.h>
 #include <LibWeb/Export.h>
 #include <LibWeb/InvalidateDisplayList.h>
@@ -146,6 +147,29 @@ enum class SetNeedsLayoutTreeUpdateReason {
 
 [[nodiscard]] Utf16View to_string(SetNeedsLayoutTreeUpdateReason);
 
+// What the constructors of the classes of nodes whose objects libweb_rust defines (see Rust/src/dom/node_objects.rs)
+// take: C++ only ever constructs a probe of such a class, from which it reads the vtable pointers that Rust writes into
+// every object of the class.
+struct VtableProbe { };
+
+// What the constructors take that construct an element over the prefix libweb_rust made for it (see
+// Rust/src/dom/element_objects.rs): libweb_rust allocated the element, made the part of it that the prefix of its
+// layout class lays out, and C++ constructs the members that come after that, its payload, in place. The constructors
+// of the classes of the prefix leave what libweb_rust owns as it is, and give C++'s own members in the prefix the
+// values libweb_rust gave them.
+struct RustMadePrefix { };
+
+// The C++ half of the elements whose objects libweb_rust defines (see DOM/ElementObjects.cpp), which the shells of
+// their classes befriend.
+struct RustElementObjectHooks;
+
+// Whether T is the C++ shell of a class of nodes whose objects libweb_rust defines whole, as RustObject: it adds no
+// member to the object Rust lays out, has no allocator of its own, so that C++ cannot allocate one, and no destructor
+// that C++ can call, as Rust destroys every one.
+template<typename T, typename RustObject>
+inline constexpr bool is_shell_of_rust_object = sizeof(T) == sizeof(RustObject) && alignof(T) == alignof(RustObject)
+    && !requires { requires IsSame<typename T::gc_allocator_marker, T>; } && !IsDestructible<T>;
+
 class WEB_API Node : public EventTarget
     , public TreeNode<Node> {
     WEB_WRAPPABLE(Node, EventTarget);
@@ -163,7 +187,7 @@ public:
 
     virtual ~Node();
 
-    NodeType type() const { return m_type; }
+    NodeType type() const { return m_core.node_type; }
     bool is_element() const { return type() == NodeType::ELEMENT_NODE; }
     bool is_text() const { return type() == NodeType::TEXT_NODE || type() == NodeType::CDATA_SECTION_NODE; }
     bool is_exclusive_text() const { return type() == NodeType::TEXT_NODE; }
@@ -195,7 +219,7 @@ public:
     bool in_a_document_tree() const;
 
     // NOTE: This is intended for the JS bindings.
-    u16 node_type() const { return (u16)m_type; }
+    u16 node_type() const { return (u16)m_core.node_type; }
 
     bool is_editable() const;
     bool is_editing_host() const;
@@ -204,11 +228,11 @@ public:
     bool may_be_editable_or_editing_host() const;
     GC::Ptr<Node> editing_host();
 
-    bool has_spelling_markers() const { return m_has_spelling_markers; }
-    void set_has_spelling_markers(Badge<Editing::SpellingMarkers>, bool value) { m_has_spelling_markers = value; }
+    bool has_spelling_markers() const { return m_core.cpp_flags.has_spelling_markers; }
+    void set_has_spelling_markers(Badge<Editing::SpellingMarkers>, bool value) { m_core.cpp_flags.has_spelling_markers = value; }
     CSS::UserSelect user_select_used_value() const;
 
-    bool in_editable_subtree() const { return m_in_editable_subtree; }
+    bool in_editable_subtree() const { return m_core.flags & RustFFI::NODE_IN_EDITABLE_SUBTREE; }
     bool recompute_editable_subtree_flag();
     void recompute_editable_subtree_flags_and_repaint();
     // Brings the editing-host and empty-text stamps of the boxes in the subtree to the nodes' editability.
@@ -272,6 +296,9 @@ public:
 
     u16 compare_document_position(GC::Ptr<Node> other);
 
+    bool is_before(Node const&) const;
+    bool is_following(Node const&) const;
+
     WebIDL::ExceptionOr<GC::Ref<Node>> replace_child(GC::Ref<Node> node, GC::Ref<Node> child);
 
     WebIDL::ExceptionOr<GC::Ref<Node>> clone_node(GC::Ptr<Document> document = nullptr, bool subtree = false, GC::Ptr<Node> parent = nullptr, GC::Ptr<HTML::CustomElementRegistry> fallback_registry = nullptr) const;
@@ -302,8 +329,8 @@ public:
 
     GC::Ptr<HTML::LocalNavigable> navigable() const;
 
-    Document& document() { return *m_document; }
-    Document const& document() const { return *m_document; }
+    Document& document() { return *m_core.document; }
+    Document const& document() const { return *m_core.document; }
 
     // AD-HOC: Version counters of the tree this node is in, for caches that depend on tree structure or contents.
     //         The DOM tree version moves whenever a node is inserted into or removed from the tree, or an element
@@ -330,35 +357,37 @@ public:
         return const_cast<Node*>(this)->shadow_including_root();
     }
 
-    Node& root() { return *m_root; }
-    Node const& root() const { return *m_root; }
+    Node& root() { return *m_core.root; }
+    Node const& root() const { return *m_core.root; }
 
     bool is_closed_shadow_hidden_from(Node const&) const;
 
-    bool is_connected() const { return m_is_connected; }
-    void set_is_connected(bool is_connected) { m_is_connected = is_connected; }
+    bool is_connected() const { return m_core.flags & RustFFI::NODE_IS_CONNECTED; }
+    void set_is_connected(bool is_connected) { set_core_flag(RustFFI::NODE_IS_CONNECTED, is_connected); }
 
-    // The generation of this node's child list in which its element children's child indices hold. A new one begins
-    // whenever an element child moves relative to the element children after it.
-    u32 child_index_generation() const { return m_child_index_generation; }
     bool is_tracked_by_style_engine() const;
+
+    // The node's identity in its document's style engine, which only an element, a text node, a shadow root or a
+    // document takes.
+    [[nodiscard]] CSS::StyleNodeID style_node_id() const { return m_core.style_node_id; }
 
     // Whether this subtree waits to take its place in the style engine's tree, and whether a shadow-including
     // descendant's subtree does. See CSS::take_in_pending_style_arrivals().
-    bool style_arrival_pending() const { return m_style_arrival_pending; }
-    void set_style_arrival_pending(bool value) { m_style_arrival_pending = value; }
-    bool descendant_style_arrival_pending() const { return m_descendant_style_arrival_pending; }
-    void set_descendant_style_arrival_pending(bool value) { m_descendant_style_arrival_pending = value; }
+    bool style_arrival_pending() const { return m_core.cpp_flags.style_arrival_pending; }
+    void set_style_arrival_pending(bool value) { m_core.cpp_flags.style_arrival_pending = value; }
+    bool descendant_style_arrival_pending() const { return m_core.cpp_flags.descendant_style_arrival_pending; }
+    void set_descendant_style_arrival_pending(bool value) { m_core.cpp_flags.descendant_style_arrival_pending = value; }
     // Whether this element arrived alone in a display:none subtree, its children waiting to arrive until something
     // could observe them. See CSS::take_in_pending_style_arrivals().
-    bool child_style_arrivals_wait() const { return m_child_style_arrivals_wait; }
-    void set_child_style_arrivals_wait(bool value) { m_child_style_arrivals_wait = value; }
+    bool child_style_arrivals_wait() const { return m_core.cpp_flags.child_style_arrivals_wait; }
+    void set_child_style_arrivals_wait(bool value) { m_core.cpp_flags.child_style_arrivals_wait = value; }
 
-    // Mirrors the slottable's assigned slot; see SlottableMixin::set_assigned_slot().
-    bool has_assigned_slot() const { return m_has_assigned_slot; }
-    void set_has_assigned_slot(Badge<SlottableMixin>, bool value) { m_has_assigned_slot = value; }
+    // OPTIMIZATION: Ancestor walks and removals ask this of every node they pass, and almost none are assigned to a slot,
+    //               so a node of any kind answers it without finding the core that holds its assigned slot.
+    bool has_assigned_slot() const { return m_core.cpp_flags.has_assigned_slot; }
+    void set_has_assigned_slot(Badge<SlottableMixin>, bool value) { m_core.cpp_flags.has_assigned_slot = value; }
 
-    bool inside_blocking_wheel_event_handler() const { return m_inside_blocking_wheel_event_handler; }
+    bool inside_blocking_wheel_event_handler() const { return m_core.cpp_flags.inside_blocking_wheel_event_handler; }
     bool update_inside_blocking_wheel_event_handler_state();
     void update_inside_blocking_wheel_event_handler_state_for_subtree();
 
@@ -367,24 +396,20 @@ public:
     Node* parent_node() { return parent(); }
     Node const* parent_node() const { return parent(); }
 
-    static constexpr GC::MemberOffset parent_node_offset() { return TreeNode<Node>::parent_offset<Node>(); }
-    static constexpr GC::MemberOffset first_child_offset() { return TreeNode<Node>::first_child_offset<Node>(); }
-    static constexpr GC::MemberOffset last_child_offset() { return TreeNode<Node>::last_child_offset<Node>(); }
-    static constexpr GC::MemberOffset previous_sibling_offset() { return TreeNode<Node>::previous_sibling_offset<Node>(); }
-    static constexpr GC::MemberOffset next_sibling_offset() { return TreeNode<Node>::next_sibling_offset<Node>(); }
+    static constexpr GC::MemberOffset parent_node_offset() { return GC_FIELD_OFFSET(Node, m_core.parent); }
+    static constexpr GC::MemberOffset first_child_offset() { return GC_FIELD_OFFSET(Node, m_core.first_child); }
+    static constexpr GC::MemberOffset last_child_offset() { return GC_FIELD_OFFSET(Node, m_core.last_child); }
+    static constexpr GC::MemberOffset previous_sibling_offset() { return GC_FIELD_OFFSET(Node, m_core.previous_sibling); }
+    static constexpr GC::MemberOffset next_sibling_offset() { return GC_FIELD_OFFSET(Node, m_core.next_sibling); }
 
     GC::Ptr<Element> parent_element();
     GC::Ptr<Element const> parent_element() const;
 
     MUST_UPCALL virtual void inserted();
     virtual void post_connection();
-    // Whether this node overrides post_connection(). Every override of post_connection() must also override this to
-    // return true, since insertions skip the post-connection steps when no inserted node has them.
-    virtual bool has_post_connection_steps() const { return false; }
-    enum class IsSubtreeRoot : u8 {
-        No,
-        Yes,
-    };
+    // Whether the node's class overrides post_connection(), which insertions skip the post-connection steps without.
+    bool has_post_connection_steps() const { return node_class_steps(node_class_id()) & RustFFI::NODE_CLASS_HAS_POST_CONNECTION_STEPS; }
+    using IsSubtreeRoot = RustFFI::IsSubtreeRoot;
     MUST_UPCALL virtual void removed_from(IsSubtreeRoot, Node* old_ancestor, Node& old_root);
     MUST_UPCALL virtual void moved_from(IsSubtreeRoot, GC::Ptr<Node> old_ancestor);
 
@@ -395,13 +420,8 @@ public:
             AllChildrenRemoved,
             Mutation,
         };
-        enum class AffectsElements {
-            No,
-            Yes,
-        };
         Type type {};
         GC::Ref<Node> node;
-        AffectsElements affects_elements { AffectsElements::No };
         // For a removal, the sibling that was before the removed node, if any.
         GC::Ptr<Node> old_previous_sibling {};
     };
@@ -419,13 +439,13 @@ public:
     // Whether the last layout tree build gave this node a box, and whether layout committed geometry for it. Code
     // that only needs to know whether there is a box should ask these instead of reaching for the box. The layout
     // node arena writes both as it changes the boxes they describe, so asking reads the node, not the arena.
-    [[nodiscard]] bool has_layout_box() const { return m_has_layout_box; }
+    [[nodiscard]] bool has_layout_box() const { return m_core.cpp_flags.has_layout_box; }
     [[nodiscard]] bool may_have_layout_box() const;
-    [[nodiscard]] bool is_rendered() const { return m_has_committed_box; }
+    [[nodiscard]] bool is_rendered() const { return m_core.cpp_flags.has_committed_box; }
     void set_box_presence(Badge<Layout::NodeArena>, bool has_layout_box, bool has_committed_box)
     {
-        m_has_layout_box = has_layout_box;
-        m_has_committed_box = has_committed_box;
+        m_core.cpp_flags.has_layout_box = has_layout_box;
+        m_core.cpp_flags.has_committed_box = has_committed_box;
     }
     void set_needs_repaint(InvalidateDisplayList = InvalidateDisplayList::PaintCommandsAndHitTestList);
     // Queues `marks` for the node's box, which the render state finds as it applies them: the marks may be made beside a
@@ -462,8 +482,6 @@ public:
 
     void set_document(Badge<Document, NamedNodeMap>, Document&);
 
-    virtual EventTarget* get_parent(Event const&) override;
-
     // Whether the node is of class T, or of a class that descends from it, which its class id tells. See
     // DOM/NodeClassId.h.
     template<typename T>
@@ -482,7 +500,8 @@ public:
     template<typename T>
     T const* fast_as() const = delete;
 
-    WebIDL::ExceptionOr<void> ensure_pre_insertion_validity(GC::Ref<Node> node, GC::Ptr<Node> child, bool exclude_all_children = false) const;
+    using ChildrenToExclude = RustFFI::ChildrenToExclude;
+    WebIDL::ExceptionOr<void> ensure_pre_insertion_validity(GC::Ref<Node> node, GC::Ptr<Node> child, ChildrenToExclude = ChildrenToExclude::Nothing) const;
 
     bool is_host_including_inclusive_ancestor_of(Node const&) const;
 
@@ -533,6 +552,19 @@ public:
     Vector<GC::Ref<RegisteredObserver>> const* registered_observer_list() const;
 
     void add_registered_observer(RegisteredObserver&);
+    // Removes the registered observers for which callback answers true from the node's registered observer list.
+    template<typename Callback>
+    void remove_registered_observers_if(Callback callback)
+    {
+        auto* registered_observer_list = this->registered_observer_list();
+        if (!registered_observer_list)
+            return;
+        registered_observer_list->remove_all_matching(callback);
+        if (registered_observer_list->is_empty())
+            set_core_flag(RustFFI::NODE_HAS_REGISTERED_OBSERVERS, false);
+    }
+    // Whether the node or one of its ancestors has registered observers, which libweb_rust reads as well.
+    bool has_observed_inclusive_ancestor() const;
 
     void queue_mutation_record(Utf16FlyString const& type, Optional<Utf16FlyString> const& attribute_name, Optional<Utf16FlyString> const& attribute_namespace, Optional<Utf16String> const& old_value, ReadonlySpan<GC::Ref<Node>> added_nodes, ReadonlySpan<GC::Ref<Node>> removed_nodes, Node* previous_sibling, Node* next_sibling);
 
@@ -616,7 +648,6 @@ protected:
 
         GC::Member<NodeList> child_nodes;
         GC::Member<HTMLCollection> children;
-        OwnPtr<HTMLCollectionCacheRegistration::List> html_collections_with_valid_caches;
 
         // The collections getElementsByTagName() returned, which it may return again for the same argument while the
         // type of the root's node document stays the same, so that type is kept with each.
@@ -629,11 +660,8 @@ protected:
         size_t collections_by_tag_name_sweep_size { 0 };
     };
 
-    void register_html_collection_with_valid_cache(HTMLCollection&);
-    void invalidate_html_collection_caches_in_ancestors(ChildrenChangedMetadata::AffectsElements);
-    void invalidate_html_collection_caches_in_ancestors_for_attribute_change(HTMLCollectionCacheRegistration::AttributeInvalidationTypes);
-
-    Node(Document&, NodeType);
+    explicit Node(VtableProbe);
+    explicit Node(RustMadePrefix);
 
     void set_document(Document&);
 
@@ -646,11 +674,14 @@ protected:
     virtual void finalize() override;
     virtual size_t external_memory_size() const override;
 
-    GC::Member<Document> m_document;
-    GC::Member<Node> m_root;
-    NodeType m_type { NodeType::INVALID };
-    bool m_has_layout_box { false };
-    bool m_has_committed_box { false };
+    // The tree state of the node, whose layout libweb_rust defines (see Rust/src/dom/node_core.rs), which reads it in
+    // place.
+    // NB: In a union, so that Node(RustMadePrefix) can leave it as libweb_rust made it.
+    union {
+        RustFFI::NodeCore m_core;
+    };
+
+    void set_core_flag(u8 flag, bool value) { m_core.flags = static_cast<u8>(value ? (m_core.flags | flag) : (m_core.flags & ~flag)); }
     // Which narrower rebuilds the layout tree update marks collected so far still permit.
     enum LayoutTreeUpdateReuseReason : u8 {
         ChildListInsertion = 1,
@@ -663,16 +694,6 @@ protected:
     [[nodiscard]] u8 layout_tree_update_reuse_reasons() const;
 
     u32 m_associated_animation_count_in_subtree { 0 };
-    bool m_in_editable_subtree { false };
-    bool m_is_connected { false };
-    // NB: These share a byte, which keeps every node from growing.
-    bool m_has_assigned_slot : 1 { false };
-    bool m_inside_blocking_wheel_event_handler : 1 { false };
-    bool m_style_arrival_pending : 1 { false };
-    bool m_descendant_style_arrival_pending : 1 { false };
-    bool m_child_style_arrivals_wait : 1 { false };
-    bool m_has_spelling_markers : 1 { false };
-    u32 m_child_index_generation { 1 };
     // The slot of the node directory that names the node by its unique id, or 0 before anything asked for the id.
     mutable u32 m_node_directory_slot { 0 };
 
@@ -683,62 +704,203 @@ protected:
     static Optional<Utf16View> first_valid_id(Utf16View, Document const&);
 
 private:
-    void run_node_iterator_pre_removing_steps();
+    friend class TreeNode<Node>;
+    friend class RustDOMHooks;
+    friend struct RustNodeObjectHooks;
+    friend struct RustElementObjectHooks;
+
+    // Visits the cells the members in the opaque slots of the node's prefixes hold (see Rust/src/dom/prefix.rs), for
+    // libweb_rust, which traces the rest of the nodes whose objects it defines.
+    void visit_cxx_slot_edges(Cell::Visitor&);
+
+    RustFFI::NodeCore& tree_node_links() { return m_core; }
+    RustFFI::NodeCore const& tree_node_links() const { return m_core; }
+
     bool schedule_list_item_renumber_for_removal();
     void report_removal_to_style_engine(Node& parent);
     void update_layout_tree_for_removal(Node& parent);
-    GC::RootVector<GC::Ref<HTML::HTMLSlotElement>> descendant_slots_before_removal(Node& parent_root);
-    void assign_slottables_after_removal(Node& parent, Node& parent_root, ReadonlySpan<GC::Ref<HTML::HTMLSlotElement>> descendant_slots);
-    void run_removing_steps(Node& parent, Node& parent_root, bool was_tracked_by_style_engine);
     void add_transient_registered_observers(Node& parent);
     void queue_tree_mutation_record_for_removal(Node& parent, GC::Ptr<Node> old_previous_sibling, GC::Ptr<Node> old_next_sibling);
 
     void queue_tree_mutation_record(ReadonlySpan<GC::Ref<Node>> added_nodes, ReadonlySpan<GC::Ref<Node>> removed_nodes, Node* previous_sibling, Node* next_sibling);
 
-    void live_range_pre_remove();
-    void live_range_pre_remove_all_children();
-
-    void insert_before_impl(GC::Ref<Node>, GC::Ptr<Node> child);
-    void adjust_live_ranges_for_insertion(Node& child, size_t count);
-    void insert_node_into_children(GC::Ref<Node>, GC::Ptr<Node> child);
-    void insert_nodes_before(ReadonlySpan<GC::Ref<Node>>, GC::Ptr<Node> child, bool suppress_observers, GC::Ref<Node> metadata_node, ChildrenChangedMetadata::AffectsElements);
     void append_child_impl(GC::Ref<Node>);
-    void remove_child_impl(GC::Ref<Node>);
-    void begin_child_index_generation();
-    void set_root_for_subtree(Node&);
+    void prepare_to_unlink_child(Node&);
+    void account_for_linked_child(Node&);
+
+    void begin_move(MoveScope&, Node& old_parent, Node& old_parent_root, Node& new_parent);
+    void after_move_unlink(Node& old_parent);
+    void after_move_link(MoveScope&, Node& old_parent, Node& old_parent_root, Node& new_parent);
+    void end_move(MoveScope&, Node& old_parent, Node& new_parent, GC::Ptr<Node> old_previous_sibling, GC::Ptr<Node> old_next_sibling, GC::Ptr<Node> new_previous_sibling, GC::Ptr<Node> child);
 
     mutable OwnPtr<RareData> m_rare_data;
 };
 
-}
-
-namespace Web::DOM {
-
-// Whether DOM/NodeClasses.json lists T, and every class T derives from, under the class it derives from.
-template<typename T>
-constexpr bool node_class_is_listed_under_its_base()
-{
-    if constexpr (!HasNodeClassId<T>)
-        return false;
-    else if constexpr (IsSame<T, Node>)
-        return NodeClassTraits<T>::parent == NodeClassId::NotANode;
-    else
-        return NodeClassTraits<T>::parent == NodeClassTraits<typename T::Base>::id && node_class_is_listed_under_its_base<typename T::Base>();
-}
+static_assert(Node::parent_node_offset().value == offsetof(RustFFI::NodePrefix, core) + offsetof(RustFFI::NodeCore, parent));
+// NB: libweb_rust reads the class id and the wrapper preservation flags of an event target from the WrappablePrefix the
+//     target starts with, where they are the embedder type id and flags of the cell.
+static_assert(sizeof(Bindings::Wrappable) == sizeof(RustFFI::WrappablePrefix));
+static_assert(GC::Cell::embedder_flags_offset() == offsetof(RustFFI::WrappablePrefix, preservation_flags));
+static_assert(GC::Cell::embedder_type_id_offset() == offsetof(RustFFI::WrappablePrefix, class_id));
+static_assert(Bindings::Wrappable::main_world_wrapper_offset() == offsetof(RustFFI::WrappablePrefix, main_world_wrapper));
+static_assert(Bindings::Wrappable::main_world_wrapper_offset() >= sizeof(JS::Cell));
 
 }
 
 namespace GC {
 
-// Gives a node, as it is constructed, the id of its class (see DOM/NodeClassId.h).
+// The size of a class C without the padding at its end, which is where the Itanium C++ ABI places what follows an object
+// of C as a base class or as a [[no_unique_address]] member: the size that Clang's __datasizeof gives, which other
+// compilers lack. The Microsoft C++ ABI places nothing in the tail padding of a base class, so there it is the size of C.
+template<typename C>
+consteval size_t size_without_tail_padding()
+{
+#if defined(AK_OS_WINDOWS)
+    return sizeof(C);
+#else
+    if constexpr (__is_abstract(C)) {
+        struct Probe : C {
+            char after;
+        };
+        return offsetof(Probe, after);
+    } else {
+        struct Probe {
+            NO_UNIQUE_ADDRESS C object;
+            char after;
+        };
+        return offsetof(Probe, after);
+    }
+#endif
+}
+
+#if defined(AK_OS_WINDOWS)
+namespace Detail {
+
+struct TailPaddingProbeBase {
+    virtual ~TailPaddingProbeBase() = default;
+    u64 word;
+    u8 byte;
+};
+
+struct TailPaddingProbe : TailPaddingProbeBase {
+    u8 after;
+};
+
+// NB: A member of a derived class comes after all of its base class, so size_without_tail_padding() is the size.
+static_assert(offsetof(TailPaddingProbe, after) == sizeof(TailPaddingProbeBase));
+
+}
+#endif
+
+// Constructs the payload of a node whose prefix libweb_rust made, with the id of its class (see DOM/NodeClassId.h), and
+// works out for DOM/NodeClassSteps.cpp which steps its class has (see Rust/src/dom/node_class.rs), which the class's
+// overrides decide. Every cell class befriends it, so it can name the overrides a class keeps private.
 template<typename T>
 requires(IsBaseOf<Web::DOM::Node, T>)
 struct CellConstructionHook<T> {
-    static void did_construct(T& node)
+    // The RustFFI::NODE_CLASS_HAS_* bits of T.
+    static constexpr u8 node_class_steps()
+    {
+        using namespace Web;
+        using namespace Web::DOM::RustFFI;
+        using DOM::Node;
+        using IsSubtreeRoot = Node::IsSubtreeRoot;
+        // NB: A form-associated class has the steps of a form-associated element, which HTML::HTMLElement runs.
+        constexpr bool is_form_associated = [] {
+            if constexpr (requires { &T::is_form_associated_element; })
+                return !IsSame<decltype(&T::is_form_associated_element), bool (HTML::FormAssociatedElement::*)() const>;
+            else
+                return false;
+        }();
+
+        u8 steps = 0;
+        if (is_form_associated || !IsOneOf<decltype(&T::inserted), void (Node::*)(), void (DOM::Element::*)(), void (HTML::HTMLElement::*)()>)
+            steps |= NODE_CLASS_HAS_INSERTION_STEPS;
+        if (is_form_associated || !IsOneOf<decltype(&T::removed_from), void (Node::*)(IsSubtreeRoot, Node*, Node&), void (DOM::Element::*)(IsSubtreeRoot, Node*, Node&), void (HTML::HTMLElement::*)(IsSubtreeRoot, Node*, Node&)>)
+            steps |= NODE_CLASS_HAS_REMOVING_STEPS;
+        // NB: The moving steps of DOM::Node tell the page of a body or frameset element.
+        if (is_form_associated || !IsOneOf<decltype(&T::moved_from), void (Node::*)(IsSubtreeRoot, GC::Ptr<Node>), void (DOM::Element::*)(IsSubtreeRoot, GC::Ptr<Node>), void (HTML::HTMLElement::*)(IsSubtreeRoot, GC::Ptr<Node>)>
+            || DOM::node_class_id_is_a<HTML::HTMLBodyElement>(DOM::NodeClassTraits<T>::id) || DOM::node_class_id_is_a<HTML::HTMLFrameSetElement>(DOM::NodeClassTraits<T>::id))
+            steps |= NODE_CLASS_HAS_MOVING_STEPS;
+        if (!IsSame<decltype(&T::post_connection), void (Node::*)()>)
+            steps |= NODE_CLASS_HAS_POST_CONNECTION_STEPS;
+        if constexpr (IsBaseOf<DOM::Element, T>) {
+            using AttributeChanged = void (DOM::Element::*)(Utf16FlyString const&, Optional<Utf16String> const&, Optional<Utf16String> const&, Optional<Utf16FlyString> const&);
+            using HTMLElementAttributeChanged = void (HTML::HTMLElement::*)(Utf16FlyString const&, Optional<Utf16String> const&, Optional<Utf16String> const&, Optional<Utf16FlyString> const&);
+            if (is_form_associated || !IsOneOf<decltype(&T::attribute_changed), AttributeChanged, HTMLElementAttributeChanged>)
+                steps |= NODE_CLASS_HAS_ATTRIBUTE_CHANGE_STEPS;
+        }
+        if (!IsSame<decltype(&T::has_activation_behavior), bool (DOM::EventTarget::*)() const>)
+            steps |= NODE_CLASS_HAS_ACTIVATION_BEHAVIOR;
+        return steps;
+    }
+
+    // Whether T adds nothing to L, the class whose prefix lays it out, that C++ runs as it makes, traces, clones,
+    // finalizes or measures a node: no member, and no override of the functions that do so. libweb_rust can then make
+    // a node of T as one of L, see Rust/src/dom/element_objects.rs. Every cell class befriends this, so the check can
+    // name the overrides a class keeps private. NB: C++ can place a member of T in the padding at the end of L, where
+    //     it leaves the size alone, so the sizes without that padding are compared as well.
+    template<typename L>
+    static constexpr bool adds_nothing_to()
+    {
+        static_assert(IsBaseOf<L, T>);
+        constexpr bool keeps_initialize_element = [] {
+            if constexpr (IsBaseOf<Web::DOM::Element, L>)
+                return IsSame<decltype(&T::initialize_element), decltype(&L::initialize_element)>;
+            else
+                return true;
+        }();
+        return sizeof(T) == sizeof(L) && size_without_tail_padding<T>() == size_without_tail_padding<L>() && alignof(T) == alignof(L)
+            && IsSame<decltype(&T::visit_edges), decltype(&L::visit_edges)>
+            && IsSame<decltype(&T::finalize), decltype(&L::finalize)>
+            && IsSame<decltype(&T::external_memory_size), decltype(&L::external_memory_size)>
+            && IsSame<decltype(&T::initialize), decltype(&L::initialize)>
+            && keeps_initialize_element
+            && IsSame<decltype(&T::cloned), decltype(&L::cloned)>;
+    }
+
+    // The RustFFI::NODE_OBJECT_* bits of T, a class of nodes with a payload after the prefix of L, its layout class:
+    // which of the functions that trace, measure and finalize a node T or a class between L and T overrides, which
+    // libweb_rust then calls for every node of T. NB: C++ cannot tell whether the members of T beyond L are trivially
+    //     destructible while the destructor of L is virtual, so the destructor of every node with a payload runs.
+    template<typename L>
+    static constexpr u32 payload_flags()
+    {
+        static_assert(IsBaseOf<L, T> && !adds_nothing_to<L>());
+        using namespace Web::DOM::RustFFI;
+        u32 flags = NODE_OBJECT_HAS_PAYLOAD;
+        if (!IsSame<decltype(&T::visit_edges), decltype(&L::visit_edges)>)
+            flags |= NODE_OBJECT_PAYLOAD_HAS_EDGES;
+        if (!IsSame<decltype(&T::external_memory_size), decltype(&L::external_memory_size)>)
+            flags |= NODE_OBJECT_PAYLOAD_HAS_EXTERNAL_MEMORY;
+        if (!IsSame<decltype(&T::finalize), decltype(&L::finalize)>)
+            flags |= NODE_OBJECT_PAYLOAD_NEEDS_FINALIZE;
+        return flags;
+    }
+
+    // Whether the constructor that makes a node of T over the prefix libweb_rust made is one C++ can call here.
+    static constexpr bool constructs_over_rust_made_prefix = requires(void* storage) { ::new (storage) T(Web::DOM::RustMadePrefix {}); };
+
+    // Constructs the payload of `node`, a new node of T whose prefix libweb_rust made (see Web::DOM::RustMadePrefix),
+    // with the constructor that takes the prefix and `args`, as Heap::allocate() constructs a cell: with collections
+    // deferred until the constructor is done, so that none traces a payload half made.
+    template<typename... Args>
+    static T& construct_payload(Web::DOM::Node& node, Args&&... args)
+    {
+        static_assert(T::cell_kind_for_class == CellKind::Other, "libweb_rust makes a node a cell of GC::CellKind::Other");
+        // NB: libweb_rust wrote the id of T's class into the prefix, see NodeClassTraits<T>::id. DOM/NodeClassSteps.cpp
+        //     checks that DOM/NodeClasses.json has T under the class it derives from.
+        static_assert(Web::DOM::HasNodeClassId<T>, "DOM/NodeClasses.json must list every class of nodes");
+        DeferGC defer_gc { node.heap() };
+        return *::new (static_cast<void*>(&node)) T(Web::DOM::RustMadePrefix {}, forward<Args>(args)...);
+    }
+
+    // Gives `probe`, a probe of T that C++ constructed (see Web::DOM::VtableProbe), the id of its class, which
+    // libweb_rust checks.
+    static void give_class_id_to_probe(T& probe)
     {
         static_assert(Web::DOM::HasNodeClassId<T>, "DOM/NodeClasses.json must list every class of nodes");
-        static_assert(Web::DOM::node_class_is_listed_under_its_base<T>(), "DOM/NodeClasses.json must list each class of nodes under the class it derives from");
-        static_cast<Web::Bindings::Wrappable&>(node).set_node_class_id(Web::DOM::NodeClassTraits<T>::id);
+        static_cast<Web::Bindings::Wrappable&>(probe).set_node_class_id(Web::DOM::NodeClassTraits<T>::id);
     }
 };
 

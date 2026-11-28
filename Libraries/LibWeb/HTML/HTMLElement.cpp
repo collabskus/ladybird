@@ -152,8 +152,6 @@ Optional<Utf16FlyString> HTMLElement::opened_in_popover_mode() const
     return rare_data ? rare_data->opened_in_popover_mode : Optional<Utf16FlyString> {};
 }
 
-GC_DEFINE_ALLOCATOR(HTMLElement);
-
 static Optional<Utf16View> optional_utf16_view(Optional<Utf16String> const& string)
 {
     if (!string.has_value())
@@ -161,9 +159,24 @@ static Optional<Utf16View> optional_utf16_view(Optional<Utf16String> const& stri
     return string->utf16_view();
 }
 
-HTMLElement::HTMLElement(DOM::Document& document, DOM::QualifiedName qualified_name)
-    : Element(document, move(qualified_name))
+HTMLElement::HTMLElement(DOM::VtableProbe probe)
+    : Element(probe)
 {
+}
+
+HTMLElement::HTMLElement(DOM::RustMadePrefix prefix)
+    : Element(prefix)
+{
+    // NB: libweb_rust reads a slot as the HTMLSlotElementPrefix it starts with, which starts with an HTMLElementPrefix.
+    static_assert(sizeof(HTMLElement) == sizeof(DOM::RustFFI::HTMLElementPrefix));
+    static_assert(offsetof(HTMLElement, m_content_editable_state) == offsetof(DOM::RustFFI::HTMLElementPrefix, content_editable_state));
+    static_assert(offsetof(HTMLElement, m_click_in_progress) == offsetof(DOM::RustFFI::HTMLElementPrefix, click_in_progress));
+    static_assert(offsetof(HTMLElement, m_popover_visibility_state) == offsetof(DOM::RustFFI::HTMLElementPrefix, popover_visibility_state));
+    static_assert(offsetof(HTMLElement, m_popover_showing_or_hiding) == offsetof(DOM::RustFFI::HTMLElementPrefix, popover_showing_or_hiding));
+
+    // NB: The fields libweb_rust reads start after all of the base class, where every C++ ABI places them, and not in
+    //     its tail padding, where only the Itanium ABI could.
+    static_assert(offsetof(HTMLElement, m_content_editable_state) >= sizeof(DOM::Element));
 }
 
 HTMLElement::~HTMLElement() = default;
@@ -177,11 +190,6 @@ void HTMLElement::set_popover_visibility_state(PopoverVisibilityState state)
         return;
     m_popover_visibility_state = state;
     CSS::record_element_state_changed(*this, CSS::PseudoClass::PopoverOpen, state == PopoverVisibilityState::Showing);
-}
-
-void HTMLElement::visit_edges(Cell::Visitor& visitor)
-{
-    Base::visit_edges(visitor);
 }
 
 // https://html.spec.whatwg.org/multipage/dom.html#dom-translate
@@ -1152,6 +1160,7 @@ void HTMLElement::attribute_changed(Utf16FlyString const& name, Optional<Utf16St
             // Having an invalid value maps to the "inherit" state.
             m_content_editable_state = ContentEditableState::Inherit;
         }
+        set_element_core_flag(DOM::RustFFI::ELEMENT_HAS_CONTENT_EDITABLE_STATE, m_content_editable_state != ContentEditableState::Inherit);
         recompute_editable_subtree_flags_and_repaint();
         for (auto const& state : previous_read_write_states)
             CSS::Invalidation::invalidate_style_after_read_write_state_change(*state.element, state.value);

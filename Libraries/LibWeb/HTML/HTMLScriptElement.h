@@ -20,7 +20,6 @@ class HTMLScriptElement final
     : public HTMLElement
     , public HTMLOrSVGScriptElement {
     WEB_WRAPPABLE(HTMLScriptElement, HTMLElement);
-    GC_DECLARE_ALLOCATOR(HTMLScriptElement);
 
 public:
     virtual ~HTMLScriptElement() override;
@@ -29,7 +28,6 @@ public:
 
     virtual void children_changed(ChildrenChangedMetadata const&) override;
     virtual void post_connection() override;
-    virtual bool has_post_connection_steps() const override { return true; }
 
     // https://html.spec.whatwg.org/multipage/scripting.html#dom-script-supports
     static bool supports(Utf16String const& type)
@@ -59,7 +57,7 @@ protected:
     virtual bool is_implicitly_potentially_render_blocking() const override;
 
 private:
-    HTMLScriptElement(DOM::Document&, DOM::QualifiedName);
+    explicit HTMLScriptElement(DOM::RustMadePrefix);
 
     GC::Ptr<DOM::DOMTokenList> m_blocking;
 

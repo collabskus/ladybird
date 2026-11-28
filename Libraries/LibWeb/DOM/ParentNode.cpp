@@ -14,6 +14,7 @@
 #include <LibWeb/DOM/NodeList.h>
 #include <LibWeb/DOM/NodeOperations.h>
 #include <LibWeb/DOM/ParentNode.h>
+#include <LibWeb/DOM/RootedNodeList.h>
 #include <LibWeb/DOM/SelectorQuery.h>
 #include <LibWeb/DOM/ShadowRoot.h>
 #include <LibWeb/Dump.h>
@@ -23,7 +24,23 @@
 
 namespace Web::DOM {
 
-GC_DEFINE_ALLOCATOR(ParentNode);
+ParentNode::ParentNode(VtableProbe probe)
+    : Node(probe)
+    , m_parent_node_core {}
+{
+    // NB: libweb_rust reads a ParentNode as the ParentNodePrefix it starts with.
+    static_assert(sizeof(ParentNode) == sizeof(RustFFI::ParentNodePrefix));
+    static_assert(offsetof(ParentNode, m_parent_node_core) == offsetof(RustFFI::ParentNodePrefix, core));
+
+    // NB: The fields libweb_rust reads start after all of the base class, where every C++ ABI places them, and not in
+    //     its tail padding, where only the Itanium ABI could.
+    static_assert(offsetof(ParentNode, m_parent_node_core) >= sizeof(Node));
+}
+
+ParentNode::ParentNode(RustMadePrefix prefix)
+    : Node(prefix)
+{
+}
 
 // https://dom.spec.whatwg.org/#dom-parentnode-queryselector
 WebIDL::ExceptionOr<GC::Ptr<Element>> ParentNode::query_selector(Utf16String const& selector_text)
@@ -85,7 +102,7 @@ GC::Ref<HTMLCollection> ParentNode::children()
     // The children getter steps are to return an HTMLCollection collection rooted at this matching only element children.
     auto& children = ensure_rare_data().children;
     if (!children) {
-        children = HTMLCollection::create(*this, HTMLCollection::Scope::Children, GC::create_function(heap(), [](Element const&) { return true; }), HTMLCollection::AttributeInvalidationType::None);
+        children = HTMLCollection::create(*this, HTMLCollection::Scope::Children, HTMLCollection::BuiltinFilter {});
     }
     return *children;
 }
@@ -123,23 +140,23 @@ GC::Ref<HTMLCollection> ParentNode::create_elements_by_tag_name_collection(Utf16
 {
     // 1. If qualifiedName is "*" (U+002A), return a HTMLCollection rooted at root, whose filter matches only descendant elements.
     if (qualified_name == u"*"sv) {
-        return HTMLCollection::create(*this, HTMLCollection::Scope::Descendants, GC::create_function(heap(), [](Element const&) { return true; }), HTMLCollection::AttributeInvalidationType::None);
+        return HTMLCollection::create(*this, HTMLCollection::Scope::Descendants, HTMLCollection::BuiltinFilter {});
     }
 
     // 2. Otherwise, if root’s node document is an HTML document, return a HTMLCollection rooted at root, whose filter matches the following descendant elements:
+    //    - Whose namespace is the HTML namespace and whose qualified name is qualifiedName, in ASCII lowercase.
+    //    - Whose namespace is not the HTML namespace and whose qualified name is qualifiedName.
     if (root().document().document_type() == Document::Type::HTML) {
-        auto lowercase_qualified_name = qualified_name.to_ascii_lowercase();
-        return HTMLCollection::create(*this, HTMLCollection::Scope::Descendants, GC::create_function(heap(), GC::captures(qualified_name, move(lowercase_qualified_name)), [](auto const& qualified_name, auto const& lowercase_qualified_name, Element const& element) {
-            // - Whose namespace is the HTML namespace and whose qualified name is qualifiedName, in ASCII lowercase.
-            if (element.namespace_uri() == Namespace::HTML)
-                return element.qualified_name() == lowercase_qualified_name;
-
-            // - Whose namespace is not the HTML namespace and whose qualified name is qualifiedName.
-            return element.qualified_name() == qualified_name; }), HTMLCollection::AttributeInvalidationType::None);
+        return HTMLCollection::create(*this, HTMLCollection::Scope::Descendants,
+            HTMLCollection::BuiltinFilter {
+                .filter = RustFFI::CollectionFilter::QualifiedNameInHtmlDocument,
+                .name = qualified_name,
+                .other_name = qualified_name.to_ascii_lowercase(),
+            });
     }
 
     // 3. Otherwise, return a HTMLCollection rooted at root, whose filter matches descendant elements whose qualified name is qualifiedName.
-    return HTMLCollection::create(*this, HTMLCollection::Scope::Descendants, GC::create_function(heap(), GC::captures(qualified_name), [](auto const& qualified_name, Element const& element) { return element.qualified_name() == qualified_name; }), HTMLCollection::AttributeInvalidationType::None);
+    return HTMLCollection::create(*this, HTMLCollection::Scope::Descendants, HTMLCollection::BuiltinFilter { .filter = RustFFI::CollectionFilter::QualifiedName, .name = qualified_name });
 }
 
 // https://dom.spec.whatwg.org/#concept-getelementsbytagnamens
@@ -152,30 +169,26 @@ GC::Ref<HTMLCollection> ParentNode::get_elements_by_tag_name_ns(Optional<Utf16Fl
 
     // 2. If both namespace and localName are "*" (U+002A), return a HTMLCollection rooted at root, whose filter matches descendant elements.
     if (namespace_ == u"*"sv && local_name == u"*"sv) {
-        return HTMLCollection::create(*this, HTMLCollection::Scope::Descendants, GC::create_function(heap(), [](Element const&) { return true; }), HTMLCollection::AttributeInvalidationType::None);
+        return HTMLCollection::create(*this, HTMLCollection::Scope::Descendants, HTMLCollection::BuiltinFilter {});
     }
 
     // 3. Otherwise, if namespace is "*" (U+002A), return a HTMLCollection rooted at root, whose filter matches descendant elements whose local name is localName.
     if (namespace_ == u"*"sv) {
-        return HTMLCollection::create(*this, HTMLCollection::Scope::Descendants, GC::create_function(heap(), GC::captures(local_name), [](auto const& local_name, Element const& element) { return element.local_name().view() == local_name.view(); }), HTMLCollection::AttributeInvalidationType::None);
+        return HTMLCollection::create(*this, HTMLCollection::Scope::Descendants, HTMLCollection::BuiltinFilter { .filter = RustFFI::CollectionFilter::LocalName, .name = local_name });
     }
 
     // 4. Otherwise, if localName is "*" (U+002A), return a HTMLCollection rooted at root, whose filter matches descendant elements whose namespace is namespace.
     if (local_name == u"*"sv) {
-        return HTMLCollection::create(*this, HTMLCollection::Scope::Descendants, GC::create_function(heap(), GC::captures(namespace_), [](auto const& namespace_, Element const& element) {
-            auto element_namespace = element.namespace_uri();
-            if (element_namespace.has_value() != namespace_.has_value())
-                return false;
-            return !namespace_.has_value() || element_namespace->view() == namespace_->view(); }), HTMLCollection::AttributeInvalidationType::None);
+        return HTMLCollection::create(*this, HTMLCollection::Scope::Descendants, HTMLCollection::BuiltinFilter { .filter = RustFFI::CollectionFilter::Namespace, .name = move(namespace_) });
     }
 
     // 5. Otherwise, return a HTMLCollection rooted at root, whose filter matches descendant elements whose namespace is namespace and local name is localName.
-    return HTMLCollection::create(*this, HTMLCollection::Scope::Descendants, GC::create_function(heap(), GC::captures(namespace_, local_name), [](auto const& namespace_, auto const& local_name, Element const& element) {
-        auto element_namespace = element.namespace_uri();
-        if (element_namespace.has_value() != namespace_.has_value())
-            return false;
-        return (!namespace_.has_value() || element_namespace->view() == namespace_->view())
-            && element.local_name().view() == local_name.view(); }), HTMLCollection::AttributeInvalidationType::None);
+    return HTMLCollection::create(*this, HTMLCollection::Scope::Descendants,
+        HTMLCollection::BuiltinFilter {
+            .filter = RustFFI::CollectionFilter::NamespaceAndLocalName,
+            .name = move(namespace_),
+            .other_name = local_name,
+        });
 }
 
 // https://dom.spec.whatwg.org/#dom-parentnode-prepend
@@ -218,7 +231,7 @@ WebIDL::ExceptionOr<void> ParentNode::replace_children(ReadonlySpan<Variant<GC::
             auto node = node_or_string.get<GC::Ref<Node>>();
             if (is<DocumentFragment>(*node) || node->parent() || &node->document() != &document() || seen_nodes.contains(*node))
                 break;
-            TRY(ensure_pre_insertion_validity(node, nullptr, true));
+            TRY(ensure_pre_insertion_validity(node, nullptr, ChildrenToExclude::ParentsChildren));
             seen_nodes.set(*node);
             detached_nodes.append(node);
         }
@@ -232,7 +245,7 @@ WebIDL::ExceptionOr<void> ParentNode::replace_children(ReadonlySpan<Variant<GC::
     auto node = TRY(convert_nodes_to_single_node(nodes, document()));
 
     // 2. Ensure pre-insertion validity of node into this before null.
-    TRY(ensure_pre_insertion_validity(node, nullptr, true));
+    TRY(ensure_pre_insertion_validity(node, nullptr, ChildrenToExclude::ParentsChildren));
 
     // 3. Replace all with node within this.
     replace_all(*node);
@@ -258,10 +271,11 @@ WebIDL::ExceptionOr<void> ParentNode::move_before(GC::Ref<Node> node, GC::Ptr<No
 // https://dom.spec.whatwg.org/#dom-document-getelementsbyclassname
 GC::Ref<HTMLCollection> ParentNode::get_elements_by_class_name(Utf16View class_names)
 {
-    Vector<Utf16String> list_of_class_names;
+    ClassNames list_of_class_names;
     auto append_class_name = [&](Utf16View class_name) {
-        if (!list_of_class_names.contains_slow(class_name))
-            list_of_class_names.append(Utf16String::from_utf16(class_name));
+        auto name = Utf16FlyString::from_utf16(class_name);
+        if (!list_of_class_names.span().contains_slow(name))
+            list_of_class_names.append(move(name));
     };
 
     Optional<size_t> token_start;
@@ -281,41 +295,30 @@ GC::Ref<HTMLCollection> ParentNode::get_elements_by_class_name(Utf16View class_n
     if (token_start.has_value())
         append_class_name(class_names.substring_view(*token_start));
 
-    return HTMLCollection::create(*this, HTMLCollection::Scope::Descendants, GC::create_function(heap(), GC::captures(move(list_of_class_names), document().in_quirks_mode()), [](auto const& list_of_class_names, auto quirks_mode, Element const& element) {
-        for (auto& name : list_of_class_names) {
-            if (!element.has_class(name.utf16_view(), quirks_mode ? CaseSensitivity::CaseInsensitive : CaseSensitivity::CaseSensitive))
-                return false;
-        }
-        return !list_of_class_names.is_empty(); }), HTMLCollection::AttributeInvalidationType::Class);
+    return HTMLCollection::create(*this, HTMLCollection::Scope::Descendants,
+        HTMLCollection::BuiltinFilter {
+            .filter = RustFFI::CollectionFilter::ClassNames,
+            .class_names = move(list_of_class_names),
+            .in_quirks_mode = document().in_quirks_mode(),
+        },
+        HTMLCollection::AttributeInvalidationType::Class);
+}
+
+void elements_with_id(Node const& scope_root, Utf16View id, InTreeOrder in_tree_order, RootedNodeList& result)
+{
+    if (id.has_latin1_storage())
+        RustFFI::rust_dom_elements_with_id(&scope_root, id.latin1_span().data(), nullptr, id.length_in_code_units(), in_tree_order == InTreeOrder::Yes, &result.core());
+    else
+        RustFFI::rust_dom_elements_with_id(&scope_root, nullptr, reinterpret_cast<u16 const*>(id.utf16_span().data()), id.length_in_code_units(), in_tree_order == InTreeOrder::Yes, &result.core());
 }
 
 GC::Ptr<Element> ParentNode::get_element_by_id(Utf16View id) const
 {
-    if (is_connected()) {
-        // For connected document and shadow root we have a cache that allows fast lookup.
-        if (is_document()) {
-            auto const& document = static_cast<Document const&>(*this);
-            return document.element_by_id().get(id, document);
-        }
-        if (is_shadow_root()) {
-            auto const& shadow_root = static_cast<ShadowRoot const&>(*this);
-            return shadow_root.element_by_id().get(id, shadow_root);
-        }
-        // The document element's inclusive subtree contains every element in the document, so the document's cache
-        // gives the same answer as walking our subtree.
-        if (auto const& document = this->document(); document.document_element() == this)
-            return document.element_by_id().get(id, document);
-    }
-
-    GC::Ptr<Element> found_element;
-    const_cast<ParentNode&>(*this).for_each_in_inclusive_subtree_of_type<Element>([&](Element& element) {
-        if (element.id().has_value() && element.id()->view() == id) {
-            found_element = &element;
-            return TraversalDecision::Break;
-        }
-        return TraversalDecision::Continue;
-    });
-    return found_element;
+    // NB: libweb_rust looks the ID up, see Rust/src/dom/id_map.rs.
+    auto const* element = id.has_latin1_storage()
+        ? RustFFI::rust_dom_get_element_by_id(this, id.latin1_span().data(), nullptr, id.length_in_code_units())
+        : RustFFI::rust_dom_get_element_by_id(this, nullptr, reinterpret_cast<u16 const*>(id.utf16_span().data()), id.length_in_code_units());
+    return static_cast<Element*>(const_cast<Node*>(element));
 }
 
 }
