@@ -12,6 +12,7 @@ use core::ptr::NonNull;
 use ak::{Utf16FlyString, Utf16String};
 use libjs_rust::api::{Gc, MarkedVec, Object, Trace};
 
+use super::node::node_of;
 pub(crate) use super::node::{
     after, append, before, child_element_count, first_element_child, last_element_child, next_element_sibling, prepend,
     previous_element_sibling, remove, replace_children, replace_with,
@@ -20,7 +21,9 @@ use crate::animations::animatable::{self, GetAnimationsOptions, UnrestrictedDoub
 use crate::animations::animation::AnyAnimation;
 use crate::bindings::conversions::CppInterface;
 use crate::bindings::cpp_cell::{CppCell, LentCppCell, cpp_class};
-use crate::bindings::dom_node::{DomNode, dom_exception, hook_exception, wrap_wrappable};
+use crate::bindings::dom_node::{
+    DomNode, dom_exception, hook_exception, validate_and_extract_exception, wrap_wrappable,
+};
 use crate::bindings::interface::Ref;
 use crate::bindings::services::{
     web_bindings_a_require_trusted_types_for_directive_was_made, web_bindings_element_attribute_map,
@@ -434,41 +437,6 @@ fn set_attribute_with_trusted_types(
     Ok(())
 }
 
-/// The DOMException that validating and extracting a namespace and a qualified name throws for `error`, one of the
-/// VALIDATE_AND_EXTRACT_* values.
-#[cold]
-#[inline(never)]
-fn validate_and_extract_exception(error: u8) -> crate::bindings::Exception {
-    let (name, message) = match error {
-        qualified_name::VALIDATE_AND_EXTRACT_INVALID_NAMESPACE_PREFIX => {
-            ("InvalidCharacterError", "Prefix not a valid namespace prefix.")
-        }
-        qualified_name::VALIDATE_AND_EXTRACT_INVALID_ATTRIBUTE_LOCAL_NAME => {
-            ("InvalidCharacterError", "Local name not a valid attribute local name.")
-        }
-        qualified_name::VALIDATE_AND_EXTRACT_INVALID_ELEMENT_LOCAL_NAME => {
-            ("InvalidCharacterError", "Local name not a valid element local name.")
-        }
-        qualified_name::VALIDATE_AND_EXTRACT_PREFIX_WITH_NULL_NAMESPACE => {
-            ("NamespaceError", "Prefix is non-null and namespace is null.")
-        }
-        qualified_name::VALIDATE_AND_EXTRACT_XML_PREFIX_WITH_NON_XML_NAMESPACE => (
-            "NamespaceError",
-            "Prefix is 'xml' and namespace is not the XML namespace.",
-        ),
-        qualified_name::VALIDATE_AND_EXTRACT_XMLNS_PREFIX_WITH_NON_XMLNS_NAMESPACE => (
-            "NamespaceError",
-            "Either qualifiedName or prefix is 'xmlns' and namespace is not the XMLNS namespace.",
-        ),
-        qualified_name::VALIDATE_AND_EXTRACT_XMLNS_NAMESPACE_WITHOUT_XMLNS_PREFIX => (
-            "NamespaceError",
-            "Namespace is the XMLNS namespace and neither qualifiedName nor prefix is 'xmlns'.",
-        ),
-        _ => unreachable!("{error} is not an error of validating and extracting"),
-    };
-    dom_exception(name, message)
-}
-
 /// https://dom.spec.whatwg.org/#dom-element-setattributens
 pub(crate) fn set_attribute_ns(
     this: &DomNode,
@@ -598,4 +566,11 @@ pub(crate) fn remove_attribute_node(this: &DomNode, _: &mut CallContext, attr: D
         return Err(dom_exception("NotFoundError", "Attribute not found"));
     }
     Ok(attr)
+}
+
+/// https://dom.spec.whatwg.org/#dom-element-shadowroot
+#[inline(always)]
+pub(crate) fn shadow_root(this: &DomNode, _: &mut CallContext) -> WebIdlResult<Option<DomNode>> {
+    // SAFETY: The node is a live element, and the bindings run on the main thread.
+    Ok(unsafe { dom_bindings::open_shadow_root(this.cell()) }.map(node_of))
 }

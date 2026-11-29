@@ -1419,6 +1419,9 @@ void ViewImplementation::enqueue_input_event(Web::InputEvent event)
     if (m_has_picture_in_picture_controls && mouse_event && !mouse_event->pointer_data.ptr() && handle_picture_in_picture_controls_mouse_event(*mouse_event))
         return;
 
+    if (key_event && key_event->type == Web::KeyEvent::Type::KeyDown)
+        allow_text_replacement_request_for(key_event->key == Web::UIEvents::KeyCode::Key_Return ? '\n' : key_event->code_point);
+
     // User input enables a single request for an external URL.
     if ((key_event && key_event->type == Web::KeyEvent::Type::KeyDown && !key_event->repeat
             && first_is_one_of(key_event->key, Web::UIEvents::KeyCode::Key_Return, Web::UIEvents::KeyCode::Key_Space))
@@ -2292,9 +2295,9 @@ void ViewImplementation::redo()
     host.async_redo();
 }
 
-void ViewImplementation::find_in_page(Utf16String const& query, CaseSensitivity case_sensitivity, bool highlight_all_matches)
+void ViewImplementation::find_in_page(Utf16String const& query, CaseSensitivity case_sensitivity)
 {
-    page().async_find_in_page(query, case_sensitivity, highlight_all_matches);
+    page().async_find_in_page(query, case_sensitivity);
 }
 
 void ViewImplementation::find_in_page_next_match()
@@ -3493,7 +3496,19 @@ void ViewImplementation::set_marked_text_from_input_method(Utf16String const& te
 void ViewImplementation::commit_text_from_input_method(Utf16String const& text, i32 replacement_start, i32 replacement_length)
 {
     auto& host = focused_navigable_host();
+    if (!text.is_empty())
+        allow_text_replacement_request_for(text.utf16_view().code_unit_at(text.length_in_code_units() - 1));
     host.async_commit_text_from_input_method(text, replacement_start, replacement_length);
+}
+
+void ViewImplementation::allow_text_replacement_request_for(u32 typed_code_point)
+{
+    static constexpr Array<u32, 10> word_enders { ' ', '\t', '\n', 0xA0, '.', ',', ';', ':', '!', '?' };
+    if (!any_of(word_enders, [&](u32 word_ender) { return word_ender == typed_code_point; }))
+        return;
+    // A few may be in flight at once, when the user types fast.
+    static constexpr size_t maximum_allowed = 4;
+    m_text_replacement_requests_allowed = min(m_text_replacement_requests_allowed + 1, maximum_allowed);
 }
 
 void ViewImplementation::unmark_text_from_input_method()
@@ -4578,6 +4593,11 @@ void ViewImplementation::did_complete_webdriver_content_command(WebContentPage& 
 
 void ViewImplementation::did_close_browsing_context(Badge<WebContentPage>)
 {
+    finish_closing_browsing_context();
+}
+
+void ViewImplementation::finish_closing_browsing_context()
+{
     discard_webdriver_input_commands();
     reject_pending_selection_requests();
 
@@ -5115,7 +5135,25 @@ void ViewImplementation::handle_web_content_process_crash(WebContentCrashReason 
         m_repeated_crash_timer->restart();
     }
 
-    respawn_web_content_process_after_crash();
+    // On a system shutdown, a tab's process can exit before the browser does, and a quitting browser needs no new one.
+    if (Core::EventLoop::current().was_exit_requested())
+        return;
+
+    // Closing the tab can destroy this view, so it's closed on a later turn of the event loop.
+    if (!respawn_web_content_process_after_crash()) {
+        if (auto pending_screenshot = move(m_pending_screenshot))
+            pending_screenshot->reject(Error::from_string_literal("The tab closed before taking the screenshot"));
+        if (auto pending_info_request = move(m_pending_info_request))
+            pending_info_request->reject(Error::from_string_literal("The tab closed before sending its page info"));
+        answer_pending_console_input_completions();
+        m_pending_webdriver_crash_commands = move(pending_crash_commands);
+        finish_closing_browsing_context();
+        Core::deferred_invoke([weak_view = make_weak_ptr()] {
+            if (weak_view && weak_view->on_close)
+                weak_view->on_close();
+        });
+        return;
+    }
 
     // A repeatedly crashing headless page is left dormant so the next WebDriver test or explicit navigation can
     // proceed without feeding an automatic restore loop. So is a page that was ended for its memory use, because
@@ -5138,7 +5176,7 @@ void ViewImplementation::handle_web_content_process_crash(WebContentCrashReason 
         complete_webdriver_input_command(command.key, JsonValue {});
 }
 
-void ViewImplementation::respawn_web_content_process_after_crash()
+bool ViewImplementation::respawn_web_content_process_after_crash()
 {
     // Nothing answers the crashed page's requests.
     fail_pending_debugger_requests();
@@ -5152,10 +5190,14 @@ void ViewImplementation::respawn_web_content_process_after_crash()
 
     // The tab is displayed by a page of a new process, standing in for the document the crashed process destroyed
     // until a document activates in the tab: the traversal recovering the tab populates one in that page.
-    // FIXME: Fail the tab, rather than crashing the whole application, if no process can be launched.
-    auto page = MUST(traversable().obtain_page_to_host_traversable({}));
-    traversable().set_page_standing_in_for_lost_document({}, page);
+    auto page = traversable().obtain_page_to_host_traversable({});
+    if (page.is_error()) {
+        warnln("Unable to launch a WebContent process for the crashed tab: {}", page.error());
+        return false;
+    }
+    traversable().set_page_standing_in_for_lost_document({}, page.release_value());
     display_page_changed({});
+    return true;
 }
 
 Optional<ViewImplementation::NavigationToRetry> ViewImplementation::navigation_to_retry_for_ongoing_navigation() const
@@ -5851,6 +5893,28 @@ void ViewImplementation::did_request_writing_suggestion(Badge<WebContentPage>, W
     spell_checker->suggest(spell_document_tag(), text, caret_offset, [page = NonnullRefPtr { requesting_page }, request_id](Optional<Web::WritingSuggestion> suggestion) {
         if (page->is_open())
             page->async_did_get_writing_suggestion(request_id, move(suggestion));
+    });
+}
+
+void ViewImplementation::did_request_text_replacement(Badge<WebContentPage>, WebContentPage& requesting_page, u64 request_id, Utf16String text)
+{
+    // Tests type through the page itself, which this view never sees.
+    auto is_test = Application::browser_options().headless_mode == HeadlessMode::Test;
+    if (!is_test && m_text_replacement_requests_allowed == 0) {
+        requesting_page.async_did_find_text_replacement(request_id, {});
+        return;
+    }
+    if (!is_test)
+        --m_text_replacement_requests_allowed;
+
+    auto* spell_checker = Application::the().spell_checker();
+    if (!spell_checker) {
+        requesting_page.async_did_find_text_replacement(request_id, {});
+        return;
+    }
+    spell_checker->find_text_replacement(spell_document_tag(), text, [page = NonnullRefPtr { requesting_page }, request_id](Optional<Web::TextReplacement> replacement) {
+        if (page->is_open())
+            page->async_did_find_text_replacement(request_id, move(replacement));
     });
 }
 

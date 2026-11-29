@@ -146,6 +146,7 @@ private:
     virtual void spell_checker_checked(u64 request_id, Vector<Web::SpellingError> errors) override;
     virtual void spell_checker_guessed(u64 request_id, Vector<Utf16String> guesses) override;
     virtual void spell_checker_suggested(u64 request_id, Optional<Web::WritingSuggestion> suggestion) override;
+    virtual void spell_checker_found_text_replacement(u64 request_id, Optional<Web::TextReplacement> replacement) override;
     virtual void external_url_handler_resolved(u64 request_id, Optional<u64> handler_id, String application_name, bool is_ladybird) override;
     virtual void external_url_launched(u64 request_id, bool launched) override;
     virtual void cancel_download(u64 id) override;
@@ -175,7 +176,7 @@ private:
     virtual void view_enqueue_pinch_event(u64 view_id, Web::PinchEvent event) override;
     virtual void view_load(u64 view_id, URL::URL url, Web::Bindings::NavigationHistoryBehavior history_behavior) override;
     virtual void view_load_html(u64 view_id, ByteString html) override;
-    virtual void view_find_in_page(u64 view_id, Utf16String query, AK::CaseSensitivity case_sensitivity, bool highlight_all_matches) override;
+    virtual void view_find_in_page(u64 view_id, Utf16String query, AK::CaseSensitivity case_sensitivity) override;
     virtual void view_set_window_position(u64 view_id, Gfx::IntPoint position) override;
     virtual void view_set_window_size(u64 view_id, Gfx::IntSize size) override;
     virtual void view_set_system_visibility_state(u64 view_id, Web::HTML::VisibilityState visibility_state) override;

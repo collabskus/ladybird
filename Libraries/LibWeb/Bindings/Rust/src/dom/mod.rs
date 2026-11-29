@@ -11,6 +11,8 @@ pub(crate) mod abort_controller;
 #[cfg(not(test))]
 pub(crate) mod abort_signal;
 #[cfg(not(test))]
+pub(crate) mod abstract_range;
+#[cfg(not(test))]
 pub(crate) mod attr;
 #[cfg(not(test))]
 pub(crate) mod character_data;
@@ -31,6 +33,8 @@ pub(crate) mod event;
 pub(crate) mod node;
 #[cfg(not(test))]
 pub(crate) mod processing_instruction;
+#[cfg(not(test))]
+pub(crate) mod range;
 #[cfg(not(test))]
 pub(crate) mod shadow_root;
 #[cfg(not(test))]

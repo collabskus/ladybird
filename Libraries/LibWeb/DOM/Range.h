@@ -42,6 +42,7 @@ Optional<RelativeBoundaryPointPosition> position_of_boundary_point_relative_to_o
 // The callbacks of the range algorithms in libweb_rust, which DOM::Node registers with the other DOM hooks.
 struct RustRangeHooks {
     static void range_boundary_points_set(AbstractRange*);
+    static void range_collapsed(AbstractRange*);
 };
 
 class WEB_API Range final : public AbstractRange {
@@ -57,45 +58,17 @@ public:
 
     WebIDL::ExceptionOr<void> set_start(GC::Ref<Node> node, WebIDL::UnsignedLong offset);
     WebIDL::ExceptionOr<void> set_end(GC::Ref<Node> node, WebIDL::UnsignedLong offset);
-    WebIDL::ExceptionOr<void> set_start_before(GC::Ref<Node> node);
-    WebIDL::ExceptionOr<void> set_start_after(GC::Ref<Node> node);
-    WebIDL::ExceptionOr<void> set_end_before(GC::Ref<Node> node);
-    WebIDL::ExceptionOr<void> set_end_after(GC::Ref<Node> node);
-    WebIDL::ExceptionOr<void> select_node(GC::Ref<Node> node);
     void collapse(bool to_start);
-    WebIDL::ExceptionOr<void> select_node_contents(GC::Ref<Node>);
-
-    // https://dom.spec.whatwg.org/#dom-range-start_to_start
-    enum HowToCompareBoundaryPoints : WebIDL::UnsignedShort {
-        START_TO_START = 0,
-        START_TO_END = 1,
-        END_TO_END = 2,
-        END_TO_START = 3,
-    };
-
-    WebIDL::ExceptionOr<WebIDL::Short> compare_boundary_points(WebIDL::UnsignedShort how, Range const& source_range) const;
 
     GC::Ref<Range> clone_range() const;
 
     GC::Ref<Node> common_ancestor_container() const;
-
-    // https://dom.spec.whatwg.org/#dom-range-detach
-    void detach() const
-    {
-        // The detach() method steps are to do nothing.
-        // Note: Its functionality (disabling a Range object) was removed, but the method itself is preserved for compatibility.
-    }
 
     bool intersects_node(GC::Ref<Node>) const;
     WebIDL::ExceptionOr<bool> is_point_in_range(GC::Ref<Node>, WebIDL::UnsignedLong offset) const;
     WebIDL::ExceptionOr<WebIDL::Short> compare_point(GC::Ref<Node>, WebIDL::UnsignedLong offset) const;
 
     WebIDL::ExceptionOr<void> delete_contents();
-    WebIDL::ExceptionOr<GC::Ref<DocumentFragment>> extract_contents();
-    WebIDL::ExceptionOr<GC::Ref<DocumentFragment>> clone_contents();
-
-    WebIDL::ExceptionOr<void> insert_node(GC::Ref<Node>);
-    WebIDL::ExceptionOr<void> surround_contents(GC::Ref<Node> new_parent);
 
     Utf16String to_string() const;
 
@@ -152,15 +125,12 @@ private:
     void update_associated_selection();
     void update_associated_highlights(GC::Ptr<Document> previous_owner_document);
     void boundary_points_set();
+    void boundary_points_collapsed();
 
     // NB: libweb_rust defines the type, see Rust/src/dom/range.rs.
     using StartOrEnd = RustFFI::StartOrEnd;
 
     WebIDL::ExceptionOr<void> set_start_or_end(GC::Ref<Node> node, u32 offset, StartOrEnd start_or_end);
-    WebIDL::ExceptionOr<void> set_boundary_point_beside_node(GC::Ref<Node>, RustFFI::BoundaryPointBesideNode);
-    WebIDL::ExceptionOr<void> select(GC::Ref<Node> node);
-
-    WebIDL::ExceptionOr<GC::Ptr<DocumentFragment>> change_contents(RustFFI::RangeContentsMethod, GC::Ptr<Node> = nullptr);
 
     void update_owner_document();
 

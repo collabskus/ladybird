@@ -419,6 +419,7 @@ public:
     Vector<GC::Ref<Range>> const& find_in_page_highlighted_matches() const { return m_find_in_page_highlighted_matches; }
     void set_find_in_page_highlighted_matches(GC::RootVector<GC::Ref<Range>>);
     void remove_find_in_page_highlighted_matches_whose_text_changed();
+    void note_find_in_page_dim_changed();
 
     Editing::SpellingMarkers& spelling_markers();
     Editing::SpellCheckController& spell_check_controller();
@@ -771,9 +772,6 @@ public:
     GC::Ref<Comment> create_comment(Utf16String data);
     WebIDL::ExceptionOr<GC::Ref<ProcessingInstruction>> create_processing_instruction(Utf16FlyString const& target, Utf16String data);
 
-    WebIDL::ExceptionOr<GC::Ref<Attr>> create_attribute(Utf16FlyString const& local_name);
-    WebIDL::ExceptionOr<GC::Ref<Attr>> create_attribute_ns(Optional<Utf16FlyString> namespace_, Utf16FlyString const& qualified_name);
-
     WebIDL::ExceptionOr<GC::Ref<Event>> create_event(Utf16FlyString const& interface);
     GC::Ref<Range> create_range();
 
@@ -848,7 +846,6 @@ public:
     WebIDL::ExceptionOr<GC::Ref<Node>> import_node(GC::Ref<Node> node, Variant<bool, ImportNodeOptions> const&);
     void adopt_node_steps(Node&);
     void adopt_node_from_other_document(Node&, Document& old_document);
-    WebIDL::ExceptionOr<GC::Ref<Node>> adopt_node(GC::Ref<Node>);
 
     DocumentType const* doctype() const;
     Utf16FlyString compat_mode() const;
@@ -1098,8 +1095,6 @@ public:
     u64 parser_generation() const { return m_parser_generation; }
 
     [[nodiscard]] bool is_temporary_document_for_fragment_parsing() const { return m_temporary_document_for_fragment_parsing; }
-
-    static bool is_valid_name(Utf16View const&);
 
     GC::Ref<NodeIterator> create_node_iterator(Node& root, unsigned what_to_show, GC::Ptr<NodeFilter>);
     GC::Ref<TreeWalker> create_tree_walker(Node& root, unsigned what_to_show, GC::Ptr<NodeFilter>);

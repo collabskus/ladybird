@@ -1339,6 +1339,12 @@ void Document::set_find_in_page_active_match(GC::Ptr<Range> active_match)
     request_frame_for_pending_repaint();
 }
 
+void Document::note_find_in_page_dim_changed()
+{
+    m_search_text_states_are_stale = true;
+    request_frame_for_pending_repaint();
+}
+
 void Document::note_selection_changed()
 {
     m_selection_states_are_stale = true;
@@ -1546,6 +1552,8 @@ void Document::remove_find_in_page_highlighted_matches_whose_text_changed()
     }
     if (matches.size() != m_find_in_page_highlighted_matches.size())
         set_find_in_page_highlighted_matches(move(matches));
+    if (m_find_in_page_highlighted_matches.is_empty() && !page().has_find_in_page_highlighted_matches())
+        page().stop_dimming_for_find_in_page();
 }
 
 // https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#dom-document-write
@@ -4289,23 +4297,6 @@ void Document::adopt_node_from_other_document(Node& node, Document& old_document
     }
 }
 
-// https://dom.spec.whatwg.org/#dom-document-adoptnode
-WebIDL::ExceptionOr<GC::Ref<Node>> Document::adopt_node(GC::Ref<Node> node)
-{
-    // 1. If node is a document, then throw a "NotSupportedError" DOMException.
-    if (is<Document>(*node))
-        return WebIDL::NotSupportedError::create("Cannot adopt a document into a document"_utf16);
-
-    // 2. If node is a shadow root, then throw a "HierarchyRequestError" DOMException.
-    if (is<ShadowRoot>(*node))
-        return WebIDL::HierarchyRequestError::create("Cannot adopt a shadow root into a document"_utf16);
-
-    adopt_node_steps(*node);
-
-    // 4. Return node.
-    return node;
-}
-
 DocumentType const* Document::doctype() const
 {
     return first_child_of_type<DocumentType>();
@@ -5813,58 +5804,6 @@ void Document::detach_parser()
     m_parser = nullptr;
 }
 
-// https://www.w3.org/TR/xml/#NT-NameStartChar
-static bool is_valid_name_start_character(u32 code_point)
-{
-    return code_point == ':'
-        || (code_point >= 'A' && code_point <= 'Z')
-        || code_point == '_'
-        || (code_point >= 'a' && code_point <= 'z')
-        || (code_point >= 0xc0 && code_point <= 0xd6)
-        || (code_point >= 0xd8 && code_point <= 0xf6)
-        || (code_point >= 0xf8 && code_point <= 0x2ff)
-        || (code_point >= 0x370 && code_point <= 0x37d)
-        || (code_point >= 0x37f && code_point <= 0x1fff)
-        || (code_point >= 0x200c && code_point <= 0x200d)
-        || (code_point >= 0x2070 && code_point <= 0x218f)
-        || (code_point >= 0x2c00 && code_point <= 0x2fef)
-        || (code_point >= 0x3001 && code_point <= 0xD7ff)
-        || (code_point >= 0xf900 && code_point <= 0xfdcf)
-        || (code_point >= 0xfdf0 && code_point <= 0xfffd)
-        || (code_point >= 0x10000 && code_point <= 0xeffff);
-}
-
-// https://www.w3.org/TR/xml/#NT-NameChar
-static inline bool is_valid_name_character(u32 code_point)
-{
-    return is_valid_name_start_character(code_point)
-        || code_point == '-'
-        || code_point == '.'
-        || (code_point >= '0' && code_point <= '9')
-        || code_point == 0xb7
-        || (code_point >= 0x300 && code_point <= 0x36f)
-        || (code_point >= 0x203f && code_point <= 0x2040);
-}
-
-// https://www.w3.org/TR/xml/#NT-Name
-bool Document::is_valid_name(Utf16View const& name)
-{
-    if (name.is_empty())
-        return false;
-    auto it = name.begin();
-
-    if (!is_valid_name_start_character(*it))
-        return false;
-    ++it;
-
-    for (; it != name.end(); ++it) {
-        if (!is_valid_name_character(*it))
-            return false;
-    }
-
-    return true;
-}
-
 // https://dom.spec.whatwg.org/#dom-document-createnodeiterator
 GC::Ref<NodeIterator> Document::create_node_iterator(Node& root, unsigned what_to_show, GC::Ptr<NodeFilter> filter)
 {
@@ -6438,6 +6377,11 @@ void Document::destroy()
     abort();
 
     m_page->notifications_document_destroyed(*this);
+    if (!m_find_in_page_highlighted_matches.is_empty()) {
+        set_find_in_page_highlighted_matches({});
+        if (!page().has_find_in_page_highlighted_matches())
+            page().stop_dimming_for_find_in_page();
+    }
     stop_compositor_animation_timers();
     cancel_active_refresh();
 
@@ -7509,33 +7453,6 @@ Vector<String> Document::cached_accessible_text_mismatches()
     }
     quick_sort(mismatches);
     return mismatches;
-}
-
-// https://dom.spec.whatwg.org/#dom-document-createattribute
-WebIDL::ExceptionOr<GC::Ref<Attr>> Document::create_attribute(Utf16FlyString const& local_name)
-{
-    // 1. If localName is not a valid attribute local name, then throw an "InvalidCharacterError" DOMException.
-    if (!is_valid_attribute_local_name(local_name))
-        return WebIDL::InvalidCharacterError::create("Invalid character in attribute name."_utf16);
-
-    // 2. If this is an HTML document, then set localName to localName in ASCII lowercase.
-    // 3. Return a new attribute whose local name is localName and node document is this.
-    if (is_html_document())
-        return Attr::create(*this, local_name.to_ascii_lowercase());
-    return Attr::create(*this, local_name);
-}
-
-// https://dom.spec.whatwg.org/#dom-document-createattributens
-WebIDL::ExceptionOr<GC::Ref<Attr>> Document::create_attribute_ns(Optional<Utf16FlyString> namespace_, Utf16FlyString const& qualified_name)
-{
-    // 1. Let (namespace, prefix, localName) be the result of validating and extracting namespace and qualifiedName given "attribute".
-    auto extracted_qualified_name_or_error = validate_and_extract(move(namespace_), qualified_name, ValidationContext::Attribute);
-    if (extracted_qualified_name_or_error.is_error())
-        return validate_and_extract_error_to_dom_exception(extracted_qualified_name_or_error.release_error());
-    auto extracted_qualified_name = extracted_qualified_name_or_error.release_value();
-
-    // 2. Return a new attribute whose namespace is namespace, namespace prefix is prefix, local name is localName, and node document is this.
-    return Attr::create(*this, extracted_qualified_name);
 }
 
 // https://html.spec.whatwg.org/multipage/browsing-the-web.html#make-active

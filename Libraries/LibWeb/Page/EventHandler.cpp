@@ -32,6 +32,7 @@
 #include <LibWeb/DOM/Text.h>
 #include <LibWeb/Editing/EditingHistory.h>
 #include <LibWeb/Editing/Internal/Algorithms.h>
+#include <LibWeb/Editing/TextReplacement.h>
 #include <LibWeb/Editing/WritingSuggestionController.h>
 #include <LibWeb/HTML/CloseWatcherManager.h>
 #include <LibWeb/HTML/DragDataStore.h>
@@ -504,6 +505,10 @@ EventResult EventHandler::handle_mousedown(CSSPixelPoint visual_viewport_positio
         }
     }
     auto pressed_on_chrome = chrome_widget || target->is_scrollbar || scrollbar_is_in_this_document;
+
+    auto press_goes_to_nested_navigable = !next_pointer_event_is_captured() && local_nested_navigable_at(*target_layout_node, node);
+    if (!pressed_on_chrome && !scrollbar_dragged_by_compositor.has_value() && !press_goes_to_nested_navigable)
+        m_navigable->page().stop_dimming_for_find_in_page();
 
     if (button == UIEvents::MouseButton::Primary) {
         clear_mousedown_tracking();
@@ -2414,6 +2419,7 @@ EventResult EventHandler::handle_keydown(UIEvents::KeyCode key, u32 modifiers, u
             FIRE(fire_text_input_event(m_navigable, "\n"_utf16));
             if (target->handle_return_key(input_type) != EventResult::Handled)
                 target->handle_insert(input_type, Utf16String::from_code_point(code_point));
+            Editing::replace_word_after_typing(*document, *target, '\n');
 
             return EventResult::Handled;
         }
@@ -2423,6 +2429,7 @@ EventResult EventHandler::handle_keydown(UIEvents::KeyCode key, u32 modifiers, u
             FIRE(input_event(UIEvents::EventNames::beforeinput, UIEvents::InputTypes::insertText, m_navigable, code_point));
             FIRE(fire_text_input_event(m_navigable, Utf16String::from_code_point(code_point)));
             target->handle_insert(UIEvents::InputTypes::insertText, Utf16String::from_code_point(code_point));
+            Editing::replace_word_after_typing(*document, *target, code_point);
             return EventResult::Handled;
         }
     } else if (auto selection = document->get_selection(); selection && !selection->is_collapsed()) {

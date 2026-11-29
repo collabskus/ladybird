@@ -36,6 +36,12 @@ crate::stage::main_thread_ffi_entries!(without_host);
 /// asserts.
 pub const RANGE_CORE_OFFSET: usize = 24;
 
+/// The embedder type ids that C++ writes into the header of the cell of each range, see DOM::AbstractRange, where the
+/// Rust bindings read them to check that an object is a range of an interface without calling into C++. They are above
+/// the ids of the classes of nodes, which AbstractRange.cpp asserts, so that no range passes for a node.
+pub const RANGE_TYPE_ID: u16 = 0xff00;
+pub const STATIC_RANGE_TYPE_ID: u16 = 0xff01;
+
 /// Whether a mutation set the start or end of the live range, which the C++ side has yet to tell the range's selection
 /// and highlights of, see hooks::live_range_boundary_points_set().
 pub const RANGE_BOUNDARY_POINT_SET_BY_MUTATION: u8 = 1 << 0;
@@ -58,6 +64,11 @@ pub struct RangeCore {
 }
 
 impl RangeCore {
+    /// The offset of the start node in the core.
+    pub(super) const START_CONTAINER_OFFSET: usize = offset_of!(RangeCore, start_container);
+    /// The offset of the end node in the core.
+    pub(super) const END_CONTAINER_OFFSET: usize = offset_of!(RangeCore, end_container);
+
     #[inline(always)]
     pub(super) fn start_container(&self) -> NodePointer {
         self.start_container.get().expect("a range has a start node")
@@ -921,22 +932,6 @@ pub unsafe extern "C" fn rust_dom_range_set_start_or_end(
     set_the_start_or_end(&main_thread, range.core(), node, offset, start_or_end)
 }
 
-/// Compares the boundary points of `range` and `source_range` as compareBoundaryPoints() does, for DOM::Range.
-///
-/// # Safety
-///
-/// The ranges must be live, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_dom_range_compare_boundary_points(
-    range: &RangeCell,
-    how: u16,
-    source_range: &RangeCell,
-) -> RangeComparison {
-    // SAFETY: Guaranteed by the caller.
-    let main_thread = unsafe { main_thread() };
-    compare_boundary_points(&main_thread, range.core(), how, source_range.core())
-}
-
 /// The common ancestor of `range`, for DOM::Range.
 ///
 /// # Safety
@@ -1190,39 +1185,6 @@ fn contains_node(main_thread: &MainThread<'_>, range: &RangeCore, node: Node<'_>
             == RelativeBoundaryPointPosition::Before
 }
 
-/// Sets the start or end of `range` to a boundary point beside `node`, as setStartBefore(), setStartAfter(),
-/// setEndBefore() and setEndAfter() do, for DOM::Range, and answers which DOMException to throw, if one is thrown.
-///
-/// # Safety
-///
-/// The range and node must be live, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_dom_range_set_boundary_point_beside_node(
-    range: &RangeCell,
-    node: &NodeCell,
-    which: BoundaryPointBesideNode,
-) -> RangeException {
-    // SAFETY: Guaranteed by the caller.
-    let main_thread = unsafe { main_thread() };
-    // SAFETY: The node is live, and nothing changes the DOM while the token is borrowed.
-    let node = unsafe { Node::from_cell(node, &main_thread) };
-    set_boundary_point_beside_node(&main_thread, range.core(), node, which)
-}
-
-/// Selects `node` within `range`, for DOM::Range, and answers which DOMException to throw, if one is thrown.
-///
-/// # Safety
-///
-/// The range and node must be live, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_dom_range_select(range: &RangeCell, node: &NodeCell) -> RangeException {
-    // SAFETY: Guaranteed by the caller.
-    let main_thread = unsafe { main_thread() };
-    // SAFETY: The node is live, and nothing changes the DOM while the token is borrowed.
-    let node = unsafe { Node::from_cell(node, &main_thread) };
-    select(range.core(), node)
-}
-
 /// Collapses `range` as collapse() does, for DOM::Range.
 ///
 /// # Safety
@@ -1231,21 +1193,6 @@ pub unsafe extern "C" fn rust_dom_range_select(range: &RangeCell, node: &NodeCel
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_dom_range_collapse(range: &RangeCell, to_start: bool) {
     collapse(range.core(), to_start);
-}
-
-/// Selects the contents of `node` within `range` as selectNodeContents() does, for DOM::Range, and answers which
-/// DOMException to throw, if one is thrown.
-///
-/// # Safety
-///
-/// The range and node must be live, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_dom_range_select_node_contents(range: &RangeCell, node: &NodeCell) -> RangeException {
-    // SAFETY: Guaranteed by the caller.
-    let main_thread = unsafe { main_thread() };
-    // SAFETY: The node is live, and nothing changes the DOM while the token is borrowed.
-    let node = unsafe { Node::from_cell(node, &main_thread) };
-    select_node_contents(range.core(), node)
 }
 
 /// The string `range` stringifies to, as a reference that passes to the caller, for DOM::Range.
@@ -1272,6 +1219,249 @@ pub unsafe extern "C" fn rust_dom_range_contains_node(range: &RangeCell, node: &
     // SAFETY: The node is live, and nothing changes the DOM while the token is borrowed.
     let node = unsafe { Node::from_cell(node, &main_thread) };
     contains_node(&main_thread, range.core(), node)
+}
+
+// The entry points of the Rust bindings of the members of AbstractRange and Range, which libweb_bindings_rust calls as
+// Rust functions through dom::bindings, and which mint the main thread token for their call. They take the ranges that
+// the bindings found behind their wrappers as the starts of their cells.
+
+/// Which interface a range must implement, as the Rust bindings check it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RangeInterface {
+    AbstractRange,
+    Range,
+    StaticRange,
+}
+
+impl RangeInterface {
+    /// Whether a cell with the embedder type id `type_id` is a range that implements the interface.
+    #[inline(always)]
+    pub fn is_implemented_by(self, type_id: u16) -> bool {
+        match self {
+            Self::AbstractRange => type_id == RANGE_TYPE_ID || type_id == STATIC_RANGE_TYPE_ID,
+            Self::Range => type_id == RANGE_TYPE_ID,
+            Self::StaticRange => type_id == STATIC_RANGE_TYPE_ID,
+        }
+    }
+}
+
+/// The node that a range keeps alive for as long as the caller holds the range.
+#[inline(always)]
+fn cell_kept_by_range<'a>(_range: &'a RangeCell, node: Node<'_>) -> &'a NodeCell {
+    // SAFETY: The node lives as long as the range keeps it, which is for as long as the caller makes no call into C++.
+    unsafe { &*core::ptr::from_ref(node.cell()) }
+}
+
+/// https://dom.spec.whatwg.org/#dom-range-startcontainer
+///
+/// # Safety
+///
+/// The range must be live, and the call must be made on the main thread.
+#[inline(always)]
+pub unsafe fn range_start_container(this: &RangeCell) -> &NodeCell {
+    // SAFETY: Guaranteed by the caller.
+    let main_thread = unsafe { main_thread() };
+    // The startContainer getter steps are to return this’s start node.
+    cell_kept_by_range(this, this.core().start(&main_thread).0)
+}
+
+/// https://dom.spec.whatwg.org/#dom-range-endcontainer
+///
+/// # Safety
+///
+/// The range must be live, and the call must be made on the main thread.
+#[inline(always)]
+pub unsafe fn range_end_container(this: &RangeCell) -> &NodeCell {
+    // SAFETY: Guaranteed by the caller.
+    let main_thread = unsafe { main_thread() };
+    // The endContainer getter steps are to return this’s end node.
+    cell_kept_by_range(this, this.core().end(&main_thread).0)
+}
+
+/// https://dom.spec.whatwg.org/#dom-range-startoffset
+///
+/// # Safety
+///
+/// The range must be live.
+#[inline(always)]
+pub unsafe fn range_start_offset(this: &RangeCell) -> u32 {
+    // The startOffset getter steps are to return this’s start offset.
+    this.core().start_offset()
+}
+
+/// https://dom.spec.whatwg.org/#dom-range-endoffset
+///
+/// # Safety
+///
+/// The range must be live.
+#[inline(always)]
+pub unsafe fn range_end_offset(this: &RangeCell) -> u32 {
+    // The endOffset getter steps are to return this’s end offset.
+    this.core().end_offset()
+}
+
+/// https://dom.spec.whatwg.org/#dom-range-collapsed
+///
+/// # Safety
+///
+/// The range must be live.
+#[inline(always)]
+pub unsafe fn range_collapsed(this: &RangeCell) -> bool {
+    // The collapsed getter steps are to return true if this is collapsed; otherwise false.
+    // A range is collapsed if its start node is its end node and its start offset is its end offset.
+    let core = this.core();
+    core.start_container() == core.end_container() && core.start_offset() == core.end_offset()
+}
+
+/// https://dom.spec.whatwg.org/#dom-range-commonancestorcontainer
+///
+/// # Safety
+///
+/// The range must be live, and the call must be made on the main thread.
+#[inline(always)]
+pub unsafe fn range_common_ancestor_container(this: &RangeCell) -> &NodeCell {
+    // SAFETY: Guaranteed by the caller.
+    let main_thread = unsafe { main_thread() };
+    // The commonAncestorContainer getter steps are to return the result of getting the common ancestor of this.
+    cell_kept_by_range(this, get_the_common_ancestor(&main_thread, this.core()))
+}
+
+/// https://dom.spec.whatwg.org/#dom-range-compareboundarypoints
+///
+/// # Safety
+///
+/// The ranges must be live, and the call must be made on the main thread.
+#[inline(always)]
+pub unsafe fn range_compare_boundary_points(this: &RangeCell, how: u16, source_range: &RangeCell) -> RangeComparison {
+    // SAFETY: Guaranteed by the caller.
+    let main_thread = unsafe { main_thread() };
+    compare_boundary_points(&main_thread, this.core(), how, source_range.core())
+}
+
+/// https://dom.spec.whatwg.org/#dom-range-ispointinrange
+///
+/// Answers the result as a value of 1 or 0.
+///
+/// # Safety
+///
+/// The range and node must be live, and the call must be made on the main thread.
+#[inline(always)]
+pub unsafe fn range_is_point_in_range(this: &RangeCell, node: &NodeCell, node_offset: u32) -> RangeComparison {
+    // SAFETY: Guaranteed by the caller.
+    let main_thread = unsafe { main_thread() };
+    // SAFETY: The node is live, and nothing changes the DOM while the token is borrowed.
+    let node = unsafe { Node::from_cell(node, &main_thread) };
+    is_point_in_range(&main_thread, this.core(), node, node_offset)
+}
+
+/// https://dom.spec.whatwg.org/#dom-range-comparepoint
+///
+/// # Safety
+///
+/// The range and node must be live, and the call must be made on the main thread.
+#[inline(always)]
+pub unsafe fn range_compare_point(this: &RangeCell, node: &NodeCell, node_offset: u32) -> RangeComparison {
+    // SAFETY: Guaranteed by the caller.
+    let main_thread = unsafe { main_thread() };
+    // SAFETY: The node is live, and nothing changes the DOM while the token is borrowed.
+    let node = unsafe { Node::from_cell(node, &main_thread) };
+    compare_point(&main_thread, this.core(), node, node_offset)
+}
+
+/// https://dom.spec.whatwg.org/#dom-range-intersectsnode
+///
+/// # Safety
+///
+/// The range and node must be live, and the call must be made on the main thread.
+#[inline(always)]
+pub unsafe fn range_intersects_node(this: &RangeCell, node: &NodeCell) -> bool {
+    // SAFETY: Guaranteed by the caller.
+    let main_thread = unsafe { main_thread() };
+    // SAFETY: The node is live, and nothing changes the DOM while the token is borrowed.
+    let node = unsafe { Node::from_cell(node, &main_thread) };
+    intersects_node(&main_thread, this.core(), node)
+}
+
+/// A method of Range that sets its boundary points, as the Rust bindings run it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SetBoundaryPoints {
+    /// https://dom.spec.whatwg.org/#dom-range-setstart
+    SetStart(u32),
+    /// https://dom.spec.whatwg.org/#dom-range-setend
+    SetEnd(u32),
+    /// setStartBefore(), setStartAfter(), setEndBefore() and setEndAfter().
+    BesideNode(BoundaryPointBesideNode),
+    /// https://dom.spec.whatwg.org/#dom-range-selectnode
+    SelectNode,
+    /// https://dom.spec.whatwg.org/#dom-range-selectnodecontents
+    SelectNodeContents,
+}
+
+/// Runs `method` on `this` with `node`, and tells the range's owner document, selection and highlights that its start
+/// or end was set, as DOM::Range does. Answers which DOMException to throw, if one is thrown, in which case the range
+/// is as it was.
+///
+/// # Safety
+///
+/// The range and node must be live, and the call must be made on the main thread.
+#[inline(always)]
+pub unsafe fn range_set_boundary_points(
+    this: &RangeCell,
+    node: &NodeCell,
+    method: SetBoundaryPoints,
+) -> RangeException {
+    // SAFETY: Guaranteed by the caller.
+    let mut main_thread = unsafe { main_thread() };
+    let exception = {
+        // SAFETY: The node is live, and nothing changes the DOM while the token is borrowed.
+        let node = unsafe { Node::from_cell(node, &main_thread) };
+        let core = this.core();
+        match method {
+            // The setStart(node, offset) method steps are to set the start of this to boundary point (node, offset).
+            SetBoundaryPoints::SetStart(node_offset) => {
+                set_the_start_or_end(&main_thread, core, node, node_offset, StartOrEnd::Start)
+            }
+            // The setEnd(node, offset) method steps are to set the end of this to boundary point (node, offset).
+            SetBoundaryPoints::SetEnd(node_offset) => {
+                set_the_start_or_end(&main_thread, core, node, node_offset, StartOrEnd::End)
+            }
+            SetBoundaryPoints::BesideNode(which) => set_boundary_point_beside_node(&main_thread, core, node, which),
+            // The selectNode(node) method steps are to select node within this.
+            SetBoundaryPoints::SelectNode => select(core, node),
+            SetBoundaryPoints::SelectNodeContents => select_node_contents(core, node),
+        }
+    };
+    if exception == RangeException::None {
+        hooks::range_boundary_points_set(&mut main_thread, NonNull::from(this));
+    }
+    exception
+}
+
+/// https://dom.spec.whatwg.org/#dom-range-collapse
+///
+/// Tells the range's selection and highlights of the change, as DOM::Range does.
+///
+/// # Safety
+///
+/// The range must be live, and the call must be made on the main thread.
+#[inline(always)]
+pub unsafe fn range_collapse(this: &RangeCell, to_start: bool) {
+    // SAFETY: Guaranteed by the caller.
+    let mut main_thread = unsafe { main_thread() };
+    collapse(this.core(), to_start);
+    hooks::range_collapsed(&mut main_thread, NonNull::from(this));
+}
+
+/// https://dom.spec.whatwg.org/#dom-range-stringifier
+///
+/// # Safety
+///
+/// The range must be live, and the call must be made on the main thread.
+#[inline(always)]
+pub unsafe fn range_stringify(this: &RangeCell) -> ak::Utf16String {
+    // SAFETY: Guaranteed by the caller.
+    let main_thread = unsafe { main_thread() };
+    stringify(&main_thread, this.core())
 }
 
 #[cfg(test)]

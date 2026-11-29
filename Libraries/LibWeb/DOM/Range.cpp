@@ -65,7 +65,7 @@ Range::Range(Document& document)
 }
 
 Range::Range(GC::Ref<Node> start_container, WebIDL::UnsignedLong start_offset, GC::Ref<Node> end_container, WebIDL::UnsignedLong end_offset)
-    : AbstractRange(start_container, start_offset, end_container, end_offset)
+    : AbstractRange(RustFFI::RANGE_TYPE_ID, start_container, start_offset, end_container, end_offset)
 {
     VERIFY(start_offset <= start_container->length());
     VERIFY(end_offset <= end_container->length());
@@ -117,6 +117,18 @@ void Range::boundary_points_set()
 void RustRangeHooks::range_boundary_points_set(AbstractRange* range)
 {
     static_cast<Range&>(*range).boundary_points_set();
+}
+
+// Tells the selection and the highlights of the range that collapse() set its start or end.
+void Range::boundary_points_collapsed()
+{
+    update_associated_selection();
+    update_associated_highlights(m_owner_document);
+}
+
+void RustRangeHooks::range_collapsed(AbstractRange* range)
+{
+    static_cast<Range&>(*range).boundary_points_collapsed();
 }
 
 void Range::set_associated_selection(Badge<Selection::Selection>, GC::Ptr<Selection::Selection> selection)
@@ -313,79 +325,12 @@ WebIDL::ExceptionOr<void> Range::set_end(GC::Ref<Node> node, WebIDL::UnsignedLon
     return set_start_or_end(node, offset, StartOrEnd::End);
 }
 
-// https://dom.spec.whatwg.org/#dom-range-setstartbefore
-// https://dom.spec.whatwg.org/#dom-range-setstartafter
-// https://dom.spec.whatwg.org/#dom-range-setendbefore
-// https://dom.spec.whatwg.org/#dom-range-setendafter
-WebIDL::ExceptionOr<void> Range::set_boundary_point_beside_node(GC::Ref<Node> node, RustFFI::BoundaryPointBesideNode which)
-{
-    // NB: libweb_rust runs the steps, see Rust/src/dom/range.rs.
-    TRY(throw_range_exception(RustFFI::rust_dom_range_set_boundary_point_beside_node(this, node.ptr(), which), 0));
-    boundary_points_set();
-    return {};
-}
-
-WebIDL::ExceptionOr<void> Range::set_start_before(GC::Ref<Node> node)
-{
-    return set_boundary_point_beside_node(node, RustFFI::BoundaryPointBesideNode::StartBefore);
-}
-
-WebIDL::ExceptionOr<void> Range::set_start_after(GC::Ref<Node> node)
-{
-    return set_boundary_point_beside_node(node, RustFFI::BoundaryPointBesideNode::StartAfter);
-}
-
-WebIDL::ExceptionOr<void> Range::set_end_before(GC::Ref<Node> node)
-{
-    return set_boundary_point_beside_node(node, RustFFI::BoundaryPointBesideNode::EndBefore);
-}
-
-WebIDL::ExceptionOr<void> Range::set_end_after(GC::Ref<Node> node)
-{
-    return set_boundary_point_beside_node(node, RustFFI::BoundaryPointBesideNode::EndAfter);
-}
-
-// https://dom.spec.whatwg.org/#dom-range-compareboundarypoints
-WebIDL::ExceptionOr<WebIDL::Short> Range::compare_boundary_points(WebIDL::UnsignedShort how, Range const& source_range) const
-{
-    // NB: libweb_rust runs the steps, see Rust/src/dom/range.rs.
-    auto comparison = RustFFI::rust_dom_range_compare_boundary_points(this, how, &source_range);
-    TRY(throw_range_exception(comparison.exception, how));
-    return comparison.value;
-}
-
-// https://dom.spec.whatwg.org/#concept-range-select
-WebIDL::ExceptionOr<void> Range::select(GC::Ref<Node> node)
-{
-    // NB: libweb_rust runs the steps, see Rust/src/dom/range.rs.
-    TRY(throw_range_exception(RustFFI::rust_dom_range_select(this, node.ptr()), 0));
-    boundary_points_set();
-    return {};
-}
-
-// https://dom.spec.whatwg.org/#dom-range-selectnode
-WebIDL::ExceptionOr<void> Range::select_node(GC::Ref<Node> node)
-{
-    // The selectNode(node) method steps are to select node within this.
-    return select(node);
-}
-
 // https://dom.spec.whatwg.org/#dom-range-collapse
 void Range::collapse(bool to_start)
 {
     // NB: libweb_rust runs the steps, see Rust/src/dom/range.rs.
     RustFFI::rust_dom_range_collapse(this, to_start);
-    update_associated_selection();
-    update_associated_highlights(m_owner_document);
-}
-
-// https://dom.spec.whatwg.org/#dom-range-selectnodecontents
-WebIDL::ExceptionOr<void> Range::select_node_contents(GC::Ref<Node> node)
-{
-    // NB: libweb_rust runs the steps, see Rust/src/dom/range.rs.
-    TRY(throw_range_exception(RustFFI::rust_dom_range_select_node_contents(this, node.ptr()), 0));
-    boundary_points_set();
-    return {};
+    boundary_points_collapsed();
 }
 
 GC::Ref<Range> Range::clone_range() const
@@ -432,27 +377,6 @@ Utf16String Range::to_string() const
     return Utf16String::adopt_raw(RustFFI::rust_dom_range_stringify(this));
 }
 
-// Runs `method`, a range method that changes the tree, with `node` as its argument, and gives back the fragment it
-// returns, if it returns one.
-WebIDL::ExceptionOr<GC::Ptr<DocumentFragment>> Range::change_contents(RustFFI::RangeContentsMethod method, GC::Ptr<Node> node)
-{
-    // NB: libweb_rust runs the steps, see Rust/src/dom/range_contents.rs. The list holds the nodes they collect.
-    RustFFI::HookException exception {};
-    RootedNodeList nodes;
-    GC::Ptr<Node> fragment;
-    auto outcome = RustFFI::rust_dom_range_change_contents(this, method, node.ptr(), &exception, &nodes.core(), &fragment);
-    if (outcome.exception == RustFFI::RangeException::CloneThrew)
-        return take_hook_exception(exception);
-    TRY(throw_range_exception(outcome.exception, outcome.argument));
-    return as_if<DocumentFragment>(fragment.ptr());
-}
-
-// https://dom.spec.whatwg.org/#dom-range-extractcontents
-WebIDL::ExceptionOr<GC::Ref<DocumentFragment>> Range::extract_contents()
-{
-    return GC::Ref { *TRY(change_contents(RustFFI::RangeContentsMethod::ExtractContents)) };
-}
-
 // https://dom.spec.whatwg.org/#contained
 bool Range::contains_node(GC::Ref<Node> node) const
 {
@@ -460,31 +384,17 @@ bool Range::contains_node(GC::Ref<Node> node) const
     return RustFFI::rust_dom_range_contains_node(this, node.ptr());
 }
 
-// https://dom.spec.whatwg.org/#dom-range-insertnode
-WebIDL::ExceptionOr<void> Range::insert_node(GC::Ref<Node> node)
-{
-    TRY(change_contents(RustFFI::RangeContentsMethod::InsertNode, node));
-    return {};
-}
-
-// https://dom.spec.whatwg.org/#dom-range-surroundcontents
-WebIDL::ExceptionOr<void> Range::surround_contents(GC::Ref<Node> new_parent)
-{
-    TRY(change_contents(RustFFI::RangeContentsMethod::SurroundContents, new_parent));
-    return {};
-}
-
-// https://dom.spec.whatwg.org/#dom-range-clonecontents
-WebIDL::ExceptionOr<GC::Ref<DocumentFragment>> Range::clone_contents()
-{
-    return GC::Ref { *TRY(change_contents(RustFFI::RangeContentsMethod::CloneContents)) };
-}
-
 // https://dom.spec.whatwg.org/#dom-range-deletecontents
 WebIDL::ExceptionOr<void> Range::delete_contents()
 {
-    TRY(change_contents(RustFFI::RangeContentsMethod::DeleteContents));
-    return {};
+    // NB: libweb_rust runs the steps, see Rust/src/dom/range_contents.rs. The list holds the nodes they collect.
+    RustFFI::HookException exception {};
+    RootedNodeList nodes;
+    GC::Ptr<Node> fragment;
+    auto outcome = RustFFI::rust_dom_range_change_contents(this, RustFFI::RangeContentsMethod::DeleteContents, nullptr, &exception, &nodes.core(), &fragment);
+    if (outcome.exception == RustFFI::RangeException::CloneThrew)
+        return take_hook_exception(exception);
+    return throw_range_exception(outcome.exception, outcome.argument);
 }
 
 // https://drafts.csswg.org/cssom-view/#dom-element-getclientrects

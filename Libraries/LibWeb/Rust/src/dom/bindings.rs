@@ -13,6 +13,7 @@ use core::cell::UnsafeCell;
 use core::ffi::c_void;
 use core::ptr::NonNull;
 
+use super::adopt::adopt;
 use super::attr::AttrCore;
 use super::attr::GetOrRemove;
 use super::attr::attr_value as attr_core_value;
@@ -40,6 +41,7 @@ use super::character_data::whole_text as text_whole_text;
 use super::clone::{CloneError, Cloning, clone_a_node};
 pub use super::hooks::FallbackRegistry;
 pub use super::hooks::HookException;
+use super::id_map::get_an_element_by_id;
 use super::insert::with_nodes_to_insert;
 use super::node::NodeCell;
 use super::node_class::NodeClassId;
@@ -55,16 +57,25 @@ pub use super::node_mixins::NodeOrString;
 pub use super::node_mixins::NodeOrStringKind;
 pub use super::node_mixins::NodesOrStringsMethod;
 use super::node_mixins::insert_nodes_or_strings as node_mixins_insert_nodes_or_strings;
+use super::node_objects::create_attr;
+use super::node_objects::create_cdata_section as node_objects_create_cdata_section;
+use super::node_objects::create_comment as node_objects_create_comment;
+use super::node_objects::create_document_fragment as node_objects_create_document_fragment;
+use super::node_objects::create_processing_instruction as node_objects_create_processing_instruction;
+use super::node_objects::create_text;
 use super::node_ref::NodeRef;
 pub use super::pre_insert::PreInsertValidity;
 use super::pre_insert::pre_insert as pre_insert_nodes;
 use super::prefix::AttrPrefix;
 use super::prefix::NodePrefix;
+use super::prefix::ShadowRootPrefix;
 use super::prefix::WrappablePrefix;
 use super::prefix::prefix_of;
 use super::qualified_name::ValidationContext;
 use super::qualified_name::XML_NAMESPACE;
+use super::qualified_name::ensure as ensure_qualified_name;
 use super::qualified_name::is_valid_attribute_local_name as qualified_name_is_valid_attribute_local_name;
+use super::qualified_name::is_valid_name;
 use super::qualified_name::validate_and_extract;
 use super::queries::LocatedNamespace;
 use super::queries::LocatedNamespaceKind;
@@ -74,11 +85,40 @@ use super::queries::equals;
 use super::queries::locate_a_namespace;
 use super::queries::lookup_prefix as queries_lookup_prefix;
 use super::queries::shadow_including_root;
+pub use super::range::BoundaryPointBesideNode;
+use super::range::RANGE_CORE_OFFSET;
+pub use super::range::RangeCell;
+pub use super::range::RangeComparison;
+use super::range::RangeCore;
+pub use super::range::RangeException;
+pub use super::range::RangeInterface;
+pub use super::range::SetBoundaryPoints;
+pub use super::range::range_collapse;
+pub use super::range::range_collapsed;
+pub use super::range::range_common_ancestor_container;
+pub use super::range::range_compare_boundary_points;
+pub use super::range::range_compare_point;
+pub use super::range::range_end_container;
+pub use super::range::range_end_offset;
+pub use super::range::range_intersects_node;
+pub use super::range::range_is_point_in_range;
+pub use super::range::range_set_boundary_points;
+pub use super::range::range_start_container;
+pub use super::range::range_start_offset;
+pub use super::range::range_stringify;
+pub use super::range_contents::RangeContentsMethod;
+pub use super::range_contents::RangeOutcome;
+pub use super::range_contents::range_change_contents;
 use super::remove::pre_remove as remove_pre_remove;
 use super::remove::remove;
 use super::replace::replace;
 use super::rooted_nodes::with_rooted_node_list;
+use super::slots::SHADOW_ROOT_CLONABLE;
+use super::slots::SHADOW_ROOT_DELEGATES_FOCUS;
+use super::slots::SHADOW_ROOT_SERIALIZABLE;
+use super::slots::ShadowRootCore;
 use super::strings::BorrowedString;
+use super::strings::units_contain_ascii_string;
 use super::strings::units_equal_ascii;
 use crate::stage::MainThread;
 
@@ -103,6 +143,11 @@ pub const NODE_NEXT_SIBLING_OFFSET: usize = core::mem::offset_of!(NodePrefix, co
 /// The offset of the GC::Member that names the element of an Attr node.
 pub const ATTR_OWNER_ELEMENT_OFFSET: usize = core::mem::offset_of!(AttrPrefix, core) + AttrCore::OWNER_ELEMENT_OFFSET;
 
+/// The offset of the GC::Member that names the start node of a range.
+pub const ABSTRACT_RANGE_START_CONTAINER_OFFSET: usize = RANGE_CORE_OFFSET + RangeCore::START_CONTAINER_OFFSET;
+/// The offset of the GC::Member that names the end node of a range.
+pub const ABSTRACT_RANGE_END_CONTAINER_OFFSET: usize = RANGE_CORE_OFFSET + RangeCore::END_CONTAINER_OFFSET;
+
 /// The class of the C++ object that a wrapper wraps, which is NodeClassId::NotANode for one that is no node.
 ///
 /// # Safety
@@ -115,6 +160,20 @@ pub unsafe fn node_class_id_of_wrappable(wrappable: NonNull<c_void>) -> NodeClas
     //     for a cell that is no node. See Bindings::Wrappable::node_class_id().
     // SAFETY: Guaranteed by the caller.
     unsafe { NodeClassId::of_cell(wrappable.as_ptr().cast_const()) }
+}
+
+/// Whether the C++ object that a wrapper wraps is a range that implements `interface`.
+///
+/// # Safety
+///
+/// `wrappable` must be the start of a live Bindings::Wrappable, such as the cell in the wrappable slot of a platform
+/// object.
+#[inline(always)]
+pub unsafe fn wrappable_is_range(wrappable: NonNull<c_void>, interface: RangeInterface) -> bool {
+    // NB: A range keeps its embedder type id where a node keeps its class id, see DOM::AbstractRange.
+    // SAFETY: Guaranteed by the caller.
+    let type_id = unsafe { node_class_id_of_wrappable(wrappable) }.index();
+    u16::try_from(type_id).is_ok_and(|type_id| interface.is_implemented_by(type_id))
 }
 
 /// The wrapper of the Bindings::Wrappable whose cell starts at `wrappable` in the main world, or none while it has
@@ -1677,4 +1736,403 @@ pub unsafe fn remove_attribute_node(this: &NodeCell, attr: &NodeCell) -> bool {
 
     // 3. Return attr.
     true
+}
+
+/// https://dom.spec.whatwg.org/#dom-nonelementparentnode-getelementbyid
+///
+/// # Safety
+///
+/// The node must be a live document or DocumentFragment node, and the call must be made on the main thread.
+#[inline(always)]
+pub unsafe fn get_element_by_id<'a>(this: &'a NodeCell, element_id: &ak::Utf16String) -> Option<&'a NodeCell> {
+    // SAFETY: Guaranteed by the caller.
+    let node = unsafe { node(this) };
+    // The getElementById(elementId) method steps are to return the result of getting an element by ID given this and
+    // elementId.
+    get_an_element_by_id(node, element_id.as_units()).map(|element| cell_of(this, element))
+}
+
+/// https://dom.spec.whatwg.org/#dom-document-doctype
+///
+/// # Safety
+///
+/// The node must be a live document, and the call must be made on the main thread.
+#[inline(always)]
+pub unsafe fn doctype(this: &NodeCell) -> Option<&NodeCell> {
+    // SAFETY: Guaranteed by the caller.
+    let node = unsafe { node(this) };
+    // The doctype getter steps are to return the child of this that is a doctype; otherwise null.
+    core::iter::successors(node.first_child(), |child| child.next_sibling())
+        .find(|child| child.node_type() == NodeType::DOCUMENT_TYPE_NODE)
+        .map(|child| cell_of(this, child))
+}
+
+/// https://dom.spec.whatwg.org/#dom-document-documentelement
+///
+/// # Safety
+///
+/// The node must be a live document, and the call must be made on the main thread.
+#[inline(always)]
+pub unsafe fn document_element(this: &NodeCell) -> Option<&NodeCell> {
+    // SAFETY: Guaranteed by the caller.
+    let node = unsafe { node(this) };
+    // The documentElement getter steps are to return this’s document element.
+    // NB: The document element of a document is the element whose parent is that document, if it exists; otherwise
+    //     null.
+    core::iter::successors(node.first_child(), |child| child.next_sibling())
+        .find(|child| child.is_element())
+        .map(|child| cell_of(this, child))
+}
+
+/// https://dom.spec.whatwg.org/#dom-document-createdocumentfragment
+///
+/// # Safety
+///
+/// The node must be a live document, and the call must be made on the main thread.
+#[inline(always)]
+pub unsafe fn create_document_fragment(this: &NodeCell) -> &NodeCell {
+    // SAFETY: Guaranteed by the caller.
+    let mut main_thread = unsafe { main_thread() };
+    // SAFETY: The node is live.
+    let document = unsafe { NodeRef::from_cell(this, &main_thread) };
+    // The createDocumentFragment() method steps are to return a new DocumentFragment node whose node document is
+    // this.
+    let fragment = node_objects_create_document_fragment(&mut main_thread, document);
+    cell_of(this, fragment)
+}
+
+/// https://dom.spec.whatwg.org/#dom-document-createtextnode
+///
+/// # Safety
+///
+/// The node must be a live document, and the call must be made on the main thread.
+#[inline(always)]
+pub unsafe fn create_text_node(this: &NodeCell, data: ak::Utf16String) -> &NodeCell {
+    // SAFETY: Guaranteed by the caller.
+    let mut main_thread = unsafe { main_thread() };
+    // SAFETY: The node is live.
+    let document = unsafe { NodeRef::from_cell(this, &main_thread) };
+    // The createTextNode(data) method steps are to return a new Text node whose data is data and node document is
+    // this.
+    let text = create_text(&mut main_thread, document, data);
+    cell_of(this, text)
+}
+
+/// https://dom.spec.whatwg.org/#dom-document-createcomment
+///
+/// # Safety
+///
+/// The node must be a live document, and the call must be made on the main thread.
+#[inline(always)]
+pub unsafe fn create_comment(this: &NodeCell, data: ak::Utf16String) -> &NodeCell {
+    // SAFETY: Guaranteed by the caller.
+    let mut main_thread = unsafe { main_thread() };
+    // SAFETY: The node is live.
+    let document = unsafe { NodeRef::from_cell(this, &main_thread) };
+    // The createComment(data) method steps are to return a new Comment node whose data is data and node document is
+    // this.
+    let comment = node_objects_create_comment(&mut main_thread, document, data);
+    cell_of(this, comment)
+}
+
+/// Why createCDATASection() threw.
+pub enum CreateCDATASectionError {
+    /// A "NotSupportedError" DOMException: this is an HTML document.
+    IsAnHTMLDocument,
+    /// An "InvalidCharacterError" DOMException: data contains "]]>".
+    InvalidData,
+}
+
+/// https://dom.spec.whatwg.org/#dom-document-createcdatasection
+///
+/// # Safety
+///
+/// The node must be a live document, and the call must be made on the main thread.
+#[inline(always)]
+pub unsafe fn create_cdata_section(
+    this: &NodeCell,
+    data: ak::Utf16String,
+) -> Result<&NodeCell, CreateCDATASectionError> {
+    // SAFETY: Guaranteed by the caller.
+    let mut main_thread = unsafe { main_thread() };
+    // SAFETY: The node is live.
+    let document = unsafe { NodeRef::from_cell(this, &main_thread) };
+
+    // 1. If this is an HTML document, then throw a "NotSupportedError" DOMException.
+    if document.document_core().flags() & DOCUMENT_IS_HTML_DOCUMENT != 0 {
+        return Err(CreateCDATASectionError::IsAnHTMLDocument);
+    }
+
+    // 2. If data contains the string "]]>", then throw an "InvalidCharacterError" DOMException.
+    if units_contain_ascii_string(data.as_units(), "]]>") {
+        return Err(CreateCDATASectionError::InvalidData);
+    }
+
+    // 3. Return a new CDATASection node with its data set to data and node document set to this.
+    let section = node_objects_create_cdata_section(&mut main_thread, document, data);
+    Ok(cell_of(this, section))
+}
+
+/// Why createProcessingInstruction() threw.
+pub enum CreateProcessingInstructionError {
+    /// An "InvalidCharacterError" DOMException: target does not match the Name production.
+    InvalidTarget,
+    /// An "InvalidCharacterError" DOMException: data contains "?>".
+    InvalidData,
+}
+
+/// https://dom.spec.whatwg.org/#dom-document-createprocessinginstruction
+///
+/// # Safety
+///
+/// The node must be a live document, and the call must be made on the main thread.
+#[inline(always)]
+pub unsafe fn create_processing_instruction<'a>(
+    this: &'a NodeCell,
+    target: &ak::Utf16String,
+    data: ak::Utf16String,
+) -> Result<&'a NodeCell, CreateProcessingInstructionError> {
+    // 1. If target does not match the Name production, then throw an "InvalidCharacterError" DOMException.
+    if !is_valid_name(target.as_units()) {
+        return Err(CreateProcessingInstructionError::InvalidTarget);
+    }
+
+    // 2. If data contains the string "?>", then throw an "InvalidCharacterError" DOMException.
+    if units_contain_ascii_string(data.as_units(), "?>") {
+        return Err(CreateProcessingInstructionError::InvalidData);
+    }
+
+    // 3. Return a new ProcessingInstruction node, with target set to target, data set to data, and node document set
+    //    to this.
+    // NB: A processing instruction keeps its target as an interned string.
+    let target = fly_string_of(borrowed(target));
+    // SAFETY: Guaranteed by the caller.
+    let mut main_thread = unsafe { main_thread() };
+    // SAFETY: The node is live.
+    let document = unsafe { NodeRef::from_cell(this, &main_thread) };
+    let processing_instruction = node_objects_create_processing_instruction(&mut main_thread, document, data, target);
+    Ok(cell_of(this, processing_instruction))
+}
+
+/// https://dom.spec.whatwg.org/#dom-document-createattribute
+///
+/// Answers none where it throws an "InvalidCharacterError" DOMException.
+///
+/// # Safety
+///
+/// The node must be a live document, and the call must be made on the main thread.
+#[inline(always)]
+pub unsafe fn create_attribute<'a>(this: &'a NodeCell, local_name: &ak::Utf16String) -> Option<&'a NodeCell> {
+    // 1. If localName is not a valid attribute local name, then throw an "InvalidCharacterError" DOMException.
+    if !qualified_name_is_valid_attribute_local_name(local_name.as_units()) {
+        return None;
+    }
+
+    // SAFETY: Guaranteed by the caller.
+    let mut main_thread = unsafe { main_thread() };
+    // SAFETY: The node is live.
+    let document = unsafe { NodeRef::from_cell(this, &main_thread) };
+
+    // 2. If this is an HTML document, then set localName to localName in ASCII lowercase.
+    // NB: The parts of a qualified name are interned strings.
+    let local_name = match document.document_core().flags() & DOCUMENT_IS_HTML_DOCUMENT != 0 {
+        true => fly_string_of(borrowed(&local_name.to_ascii_lowercase())),
+        false => fly_string_of(borrowed(local_name)),
+    };
+
+    // 3. Return a new attribute whose local name is localName and node document is this.
+    // SAFETY: The interned string lives for the call.
+    let name = unsafe { ensure_qualified_name(&mut main_thread, local_name.raw_identity(), 0, 0) };
+    let attr = create_attr(&mut main_thread, document, name, ak::Utf16String::default(), None);
+    Some(cell_of(this, attr))
+}
+
+/// https://dom.spec.whatwg.org/#dom-document-createattributens
+///
+/// Answers the VALIDATE_AND_EXTRACT_* value that names the DOMException it throws, if it throws one.
+///
+/// # Safety
+///
+/// The node must be a live document, and the call must be made on the main thread.
+#[inline(always)]
+pub unsafe fn create_attribute_ns<'a>(
+    this: &'a NodeCell,
+    namespace: Option<&ak::Utf16String>,
+    qualified_name: &ak::Utf16String,
+) -> Result<&'a NodeCell, u8> {
+    // NB: The parts of a qualified name are interned strings.
+    let namespace = namespace.map(|namespace| fly_string_of(borrowed(namespace)));
+    let qualified_name = fly_string_of(borrowed(qualified_name));
+
+    // 1. Let (namespace, prefix, localName) be the result of validating and extracting namespace and qualifiedName
+    //    given "attribute".
+    // SAFETY: Guaranteed by the caller.
+    let mut main_thread = unsafe { main_thread() };
+    // SAFETY: The interned strings live for the call.
+    let extracted = unsafe {
+        validate_and_extract(
+            &mut main_thread,
+            namespace.as_ref().map_or(0, ak::Utf16FlyString::raw_identity),
+            qualified_name.raw_identity(),
+            ValidationContext::Attribute,
+        )
+    };
+    let Some(name) = extracted.name else {
+        return Err(extracted.error);
+    };
+
+    // 2. Return a new attribute whose namespace is namespace, namespace prefix is prefix, local name is localName, and
+    //    node document is this.
+    // SAFETY: The node is live.
+    let document = unsafe { NodeRef::from_cell(this, &main_thread) };
+    // NB: The reference to the name that validating and extracting passes on passes to the attribute.
+    let attr = create_attr(&mut main_thread, document, name, ak::Utf16String::default(), None);
+    Ok(cell_of(this, attr))
+}
+
+/// Why adoptNode() threw.
+pub enum AdoptNodeError {
+    /// A "NotSupportedError" DOMException: node is a document.
+    IsADocument,
+    /// A "HierarchyRequestError" DOMException: node is a shadow root.
+    IsAShadowRoot,
+}
+
+/// https://dom.spec.whatwg.org/#dom-document-adoptnode
+///
+/// # Safety
+///
+/// The nodes must be live, `this` a document, and the call must be made on the main thread. Adopting the node calls
+/// into C++, which may enqueue custom element reactions.
+#[inline(always)]
+pub unsafe fn adopt_node(this: &NodeCell, node: &NodeCell) -> Result<(), AdoptNodeError> {
+    // SAFETY: Guaranteed by the caller.
+    let mut main_thread = unsafe { main_thread() };
+    // SAFETY: The nodes are live.
+    let reference = |cell| unsafe { NodeRef::from_cell(cell, &main_thread) };
+    let (document, node) = (reference(this), reference(node));
+
+    // 1. If node is a document, then throw a "NotSupportedError" DOMException.
+    if node.node_type() == NodeType::DOCUMENT_NODE {
+        return Err(AdoptNodeError::IsADocument);
+    }
+
+    // 2. If node is a shadow root, then throw a "HierarchyRequestError" DOMException.
+    if node.is_shadow_root() {
+        return Err(AdoptNodeError::IsAShadowRoot);
+    }
+
+    // 3. Adopt node into this.
+    adopt(&mut main_thread, node, document);
+
+    // 4. Return node.
+    // NB: The caller holds node, which it returns.
+    Ok(())
+}
+
+/// https://dom.spec.whatwg.org/#dom-element-shadowroot
+///
+/// # Safety
+///
+/// The node must be a live element, and the call must be made on the main thread.
+#[inline(always)]
+pub unsafe fn open_shadow_root(this: &NodeCell) -> Option<&NodeCell> {
+    // SAFETY: Guaranteed by the caller.
+    let element = unsafe { node(this) };
+    // 1. Let shadow be this’s shadow root.
+    let shadow = element.shadow_root()?;
+
+    // 2. If shadow is null or its mode is "closed", then return null.
+    if shadow.is_closed_shadow_root() {
+        return None;
+    }
+
+    // 3. Return shadow.
+    Some(cell_of(this, shadow))
+}
+
+/// https://dom.spec.whatwg.org/#dom-shadowroot-mode
+///
+/// Answers whether the mode is "closed", rather than "open".
+///
+/// # Safety
+///
+/// The node must be a live shadow root, and the call must be made on the main thread.
+#[inline(always)]
+pub unsafe fn shadow_root_mode_is_closed(this: &NodeCell) -> bool {
+    // SAFETY: Guaranteed by the caller.
+    let shadow_root = unsafe { node(this) };
+    // The mode getter steps are to return this’s mode.
+    shadow_root.is_closed_shadow_root()
+}
+
+/// A flag of a shadow root that an attribute of ShadowRoot returns.
+#[derive(Clone, Copy)]
+pub enum ShadowRootFlag {
+    /// https://dom.spec.whatwg.org/#shadowroot-delegates-focus
+    DelegatesFocus,
+    /// https://dom.spec.whatwg.org/#shadowroot-serializable
+    Serializable,
+    /// https://dom.spec.whatwg.org/#shadowroot-clonable
+    Clonable,
+}
+
+/// https://dom.spec.whatwg.org/#dom-shadowroot-delegatesfocus
+///
+/// # Safety
+///
+/// The node must be a live shadow root, and the call must be made on the main thread.
+#[inline(always)]
+pub unsafe fn shadow_root_flag(this: &NodeCell, flag: ShadowRootFlag) -> bool {
+    // The delegatesFocus getter steps are to return this’s delegates focus.
+    // The serializable getter steps are to return this’s serializable.
+    // The clonable getter steps are to return this’s clonable.
+    let bit = match flag {
+        ShadowRootFlag::DelegatesFocus => SHADOW_ROOT_DELEGATES_FOCUS,
+        ShadowRootFlag::Serializable => SHADOW_ROOT_SERIALIZABLE,
+        ShadowRootFlag::Clonable => SHADOW_ROOT_CLONABLE,
+    };
+    // SAFETY: Guaranteed by the caller.
+    unsafe { shadow_root_core_of(this) }.flags() & bit != 0
+}
+
+/// https://dom.spec.whatwg.org/#dom-shadowroot-slotassignment
+///
+/// Answers whether the slot assignment is "manual", rather than "named".
+///
+/// # Safety
+///
+/// The node must be a live shadow root, and the call must be made on the main thread.
+#[inline(always)]
+pub unsafe fn shadow_root_slot_assignment_is_manual(this: &NodeCell) -> bool {
+    // The slotAssignment getter steps are to return this’s slot assignment.
+    // SAFETY: Guaranteed by the caller.
+    unsafe { shadow_root_core_of(this) }.is_manual()
+}
+
+/// The core of the shadow root `this`, which the bindings found behind a ShadowRoot wrapper, read without checking the
+/// node's class again.
+///
+/// # Safety
+///
+/// The node must be a live shadow root, and the call must be made on the main thread.
+#[inline(always)]
+unsafe fn shadow_root_core_of(this: &NodeCell) -> &ShadowRootCore {
+    // SAFETY: Every shadow root starts with a ShadowRootPrefix, which ShadowRoot.cpp asserts, and the caller guarantees
+    //         that the node is one.
+    &unsafe { prefix_of::<ShadowRootPrefix, _>(core::ptr::from_ref(this)) }.core
+}
+
+/// https://dom.spec.whatwg.org/#dom-shadowroot-host
+///
+/// # Safety
+///
+/// The node must be a live shadow root, and the call must be made on the main thread.
+#[inline(always)]
+pub unsafe fn shadow_root_host(this: &NodeCell) -> &NodeCell {
+    // SAFETY: Guaranteed by the caller.
+    let shadow_root = unsafe { node(this) };
+    // The host getter steps are to return this’s host.
+    let host = shadow_root.host().expect("a shadow root has a host");
+    cell_of(this, host)
 }

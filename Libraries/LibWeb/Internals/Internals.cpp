@@ -1199,12 +1199,13 @@ Utf16String Internals::selected_text_for_clipboard()
     return {};
 }
 
-void Internals::find_in_page(Utf16String const& query, bool highlight_all, bool case_sensitive)
+void Internals::find_in_page(Utf16String const& query, bool highlight_all, bool case_sensitive, bool dim_page)
 {
     page().find_in_page({
         .string = query,
         .case_sensitivity = case_sensitive ? CaseSensitivity::CaseSensitive : CaseSensitivity::CaseInsensitive,
         .highlight_all_matches = highlight_all,
+        .dim_page = dim_page,
     });
 }
 
@@ -1216,6 +1217,11 @@ void Internals::find_in_page_next_match()
 void Internals::find_in_page_end()
 {
     page().find_in_page_end();
+}
+
+bool Internals::is_dimmed_for_find_in_page()
+{
+    return page().is_dimmed_for_find_in_page(window().associated_document());
 }
 
 WebIDL::ExceptionOr<void> Internals::set_clipboard_file(Utf16String const& name, Utf16String const& mime_type, Utf16String const& data)
@@ -1388,6 +1394,13 @@ void Internals::spoof_current_origin_in_this_process(Utf16String const& url_stri
     auto url = DOMURL::parse(url_string.utf16_view());
     VERIFY(url.has_value());
     window().associated_document().set_origin(url->origin());
+}
+
+void Internals::spoof_current_url_in_this_process(Utf16String const& url_string)
+{
+    auto url = DOMURL::parse(url_string.utf16_view());
+    VERIFY(url.has_value());
+    window().associated_document().set_url(url.release_value());
 }
 
 void Internals::load_url(Utf16String const& url_string)
@@ -4278,6 +4291,17 @@ GC::Ref<WebIDL::Promise> Internals::writing_suggestion_settled()
     auto& realm = window().principal_realm();
     auto promise = WebIDL::create_promise_for(window());
     page().when_writing_suggestions_settled(GC::create_function(heap(), GC::captures(realm, promise), [](auto& realm, auto& promise) {
+        HTML::TemporaryExecutionContext execution_context { realm };
+        WebIDL::resolve_promise(promise);
+    }));
+    return promise;
+}
+
+GC::Ref<WebIDL::Promise> Internals::text_replacement_settled()
+{
+    auto& realm = window().principal_realm();
+    auto promise = WebIDL::create_promise_for(window());
+    page().when_text_replacements_settled(GC::create_function(heap(), GC::captures(realm, promise), [](auto& realm, auto& promise) {
         HTML::TemporaryExecutionContext execution_context { realm };
         WebIDL::resolve_promise(promise);
     }));

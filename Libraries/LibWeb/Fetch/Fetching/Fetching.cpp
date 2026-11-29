@@ -409,11 +409,11 @@ static NonnullRefPtr<PendingResponse> get_response(Infrastructure::FetchParams c
 
         // 2. Let corsWithPreflightResponse be the result of running HTTP fetch given fetchParams and true.
         auto cors_with_preflight_response = http_fetch(fetch_params, MakeCORSPreflight::Yes);
-        cors_with_preflight_response->when_loaded([request, returned_pending_response](NonnullRefPtr<Infrastructure::Response> cors_with_preflight_response) {
+        cors_with_preflight_response->when_loaded([request, returned_pending_response, preflight_cache = NonnullRefPtr { fetch_params.engine_record()->preflight_cache() }](NonnullRefPtr<Infrastructure::Response> cors_with_preflight_response) {
             dbgln_if(WEB_FETCH_DEBUG, "Fetch: Running 'main fetch' cors_with_preflight_response load callback");
             // 3. If corsWithPreflightResponse is a network error, then clear cache entries using request.
             if (cors_with_preflight_response->is_network_error()) {
-                Infrastructure::PreflightCache::the().clear_cache_entries(request);
+                preflight_cache->clear_cache_entries(request);
             }
 
             // 4. Return corsWithPreflightResponse.
@@ -1200,25 +1200,27 @@ NonnullRefPtr<PendingResponse> http_fetch(Infrastructure::FetchParams const& fet
     if (!response) {
         // 1. If makeCORSPreflight is true and one of these conditions is true:
         RefPtr<PendingResponse> pending_preflight_response;
-        auto& preflight_cache = Infrastructure::PreflightCache::the();
+        if (make_cors_preflight == MakeCORSPreflight::Yes) {
+            auto& preflight_cache = fetch_params.engine_record()->preflight_cache();
 
-        // - There is no method cache entry match for request's method using request,
-        //   and either request's method is not a CORS-safelisted method or request's use-CORS-preflight flag is set.
-        bool method_needs_preflight = !preflight_cache.is_a_method_cache_entry_match(*request, request->method())
-            && (!HTTP::is_cors_safelisted_method(request->method()) || request->use_cors_preflight());
+            // - There is no method cache entry match for request's method using request,
+            //   and either request's method is not a CORS-safelisted method or request's use-CORS-preflight flag is set.
+            bool method_needs_preflight = !preflight_cache.is_a_method_cache_entry_match(*request, request->method())
+                && (!HTTP::is_cors_safelisted_method(request->method()) || request->use_cors_preflight());
 
-        // - There is at least one item in the CORS-unsafe request-header names with request's header list for
-        //   which there is no header-name cache entry match using request.
-        bool headers_need_preflight = any_of(Infrastructure::get_cors_unsafe_header_names(request->header_list()),
-            [&](auto const& name) {
-                return !preflight_cache.is_a_header_name_cache_entry_match(*request, name);
-            });
+            // - There is at least one item in the CORS-unsafe request-header names with request's header list for
+            //   which there is no header-name cache entry match using request.
+            bool headers_need_preflight = any_of(Infrastructure::get_cors_unsafe_header_names(request->header_list()),
+                [&](auto const& name) {
+                    return !preflight_cache.is_a_header_name_cache_entry_match(*request, name);
+                });
 
-        if (make_cors_preflight == MakeCORSPreflight::Yes && (method_needs_preflight || headers_need_preflight)) {
-            // 1. Let preflightResponse be the result of running CORS-preflight fetch given request.
-            pending_preflight_response = cors_preflight_fetch(fetch_params);
+            if (method_needs_preflight || headers_need_preflight) {
+                // 1. Let preflightResponse be the result of running CORS-preflight fetch given request.
+                pending_preflight_response = cors_preflight_fetch(fetch_params);
 
-            // NOTE: Step 2 is performed in pending_preflight_response's load callback below.
+                // NOTE: Step 2 is performed in pending_preflight_response's load callback below.
+            }
         }
         // NOTE: This step checks the CORS-preflight cache and if there is no suitable entry it performs a
         //       CORS-preflight fetch which, if successful, populates the cache. The purpose of the CORS-preflight
@@ -2576,7 +2578,7 @@ NonnullRefPtr<PendingResponse> cors_preflight_fetch(Infrastructure::FetchParams 
     // AD-HOC: The preflight's network request is loaded for the page of the fetch it is for, and reported as one of
     //         that fetch's network requests. Its fetch params name that fetch's controller, with a control block of
     //         their own.
-    auto preflight_fetch_params = Infrastructure::FetchParams::create(fetch_params.controller_token(), fetch_params.controller_registry(), Infrastructure::FetchControlBlock::create(), preflight, timing_info, fetch_params.loader_config_snapshot());
+    auto preflight_fetch_params = Infrastructure::FetchParams::create(fetch_params.controller_token(), Infrastructure::FetchControlBlock::create(), preflight, timing_info, fetch_params.loader_config_snapshot());
     auto* engine_record = fetch_params.engine_record();
     VERIFY(engine_record);
     preflight_fetch_params->set_engine_record(*engine_record);
@@ -2715,7 +2717,7 @@ NonnullRefPtr<PendingResponse> cors_preflight_fetch(Infrastructure::FetchParams 
             //     to max-age.
             // 13. For each method in methods for which there is no method cache entry match using request, create a new cache entry
             //     with request, max-age, method, and null.
-            auto& preflight_cache = Infrastructure::PreflightCache::the();
+            auto& preflight_cache = preflight_fetch_params->engine_record()->preflight_cache();
             for (auto const& method : methods)
                 preflight_cache.cache_method(request, method, max_age);
 

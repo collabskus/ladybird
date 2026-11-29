@@ -310,7 +310,6 @@ public:
 
     WebIDL::ExceptionOr<GC::Ref<ShadowRoot>> attach_shadow(ShadowRootOptions const&);
     WebIDL::ExceptionOr<void> attach_a_shadow_root(ShadowRootMode mode, bool clonable, bool serializable, bool delegates_focus, SlotAssignmentMode slot_assignment, GC::Ptr<HTML::CustomElementRegistry> registry);
-    GC::Ptr<ShadowRoot> open_shadow_root() const;
 
     WebIDL::ExceptionOr<bool> matches(Utf16String const& selectors) const;
     WebIDL::ExceptionOr<DOM::Element const*> closest(Utf16String const& selectors) const;
@@ -1121,12 +1120,13 @@ bool call_with_code_units(Utf16View const& string)
     return predicate(nullptr, reinterpret_cast<u16 const*>(string.utf16_span().data()), string.length_in_code_units());
 }
 
-// https://dom.spec.whatwg.org/#valid-attribute-local-name
-// NB: libweb_rust runs the algorithm, see Rust/src/dom/qualified_name.rs, as for the one below.
-inline bool is_valid_attribute_local_name(Utf16View const& local_name) { return call_with_code_units<RustFFI::rust_dom_is_valid_attribute_local_name>(local_name); }
-
 // https://dom.spec.whatwg.org/#valid-element-local-name
+// NB: libweb_rust runs the algorithm, see Rust/src/dom/qualified_name.rs.
 inline bool is_valid_element_local_name(Utf16View const& name) { return call_with_code_units<RustFFI::rust_dom_is_valid_element_local_name>(name); }
+
+// https://www.w3.org/TR/xml/#NT-Name
+// NB: libweb_rust runs the algorithm, see Rust/src/dom/qualified_name.rs.
+inline bool is_valid_name(Utf16View const& name) { return call_with_code_units<RustFFI::rust_dom_is_valid_name>(name); }
 
 using ValidationContext = RustFFI::ValidationContext;
 

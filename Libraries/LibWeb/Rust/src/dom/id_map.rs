@@ -233,8 +233,6 @@ fn connected_id(node: &NodeRef) -> Option<&FlyStringField> {
 }
 
 /// Puts `node`, which has just joined a connected tree, in the tree's map if it is an element with an ID.
-///
-/// NB: The node's connected flag is set by its insertion steps, which come after this.
 #[inline(always)]
 pub(super) fn element_connected(main_thread: &mut MainThread<'_>, node: NodeRef) {
     if let Some(id) = node.element_core().and_then(|core| core.id()) {
@@ -331,7 +329,7 @@ fn first_inclusive_descendant_with_id(node: NodeRef, id: &Utf16StringUnits<'_>) 
 ///
 /// NB: This looks among node's inclusive descendants, which only differs from its descendants for an element, which C++
 ///     also asks about.
-fn get_an_element_by_id(node: NodeRef, element_id: Utf16StringUnits<'_>) -> Option<NodeRef> {
+pub(super) fn get_an_element_by_id(node: NodeRef, element_id: Utf16StringUnits<'_>) -> Option<NodeRef> {
     // To get an element by ID, given a node node and a string elementId, return the first element, in tree order,
     // within node's descendants, whose ID is elementId; otherwise, if there is no such element, null.
     // OPTIMIZATION: A connected document or shadow root looks the ID up in its map, and so does the document element,

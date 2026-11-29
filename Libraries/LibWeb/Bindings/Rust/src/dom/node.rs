@@ -32,7 +32,7 @@ pub(crate) fn is_connected(this: &DomNode, _: &mut CallContext) -> WebIdlResult<
 
 /// The node that the cell is, which the DOM keeps alive for as long as it keeps `this` alive.
 #[inline(always)]
-fn node_of(cell: &NodeCell) -> DomNode {
+pub(crate) fn node_of(cell: &NodeCell) -> DomNode {
     // SAFETY: The entry points of libweb_rust return live nodes.
     unsafe { DomNode::from_cell(cell) }
 }
@@ -155,6 +155,17 @@ pub(crate) fn last_element_child(this: &DomNode, _: &mut CallContext) -> WebIdlR
 pub(crate) fn child_element_count(this: &DomNode, _: &mut CallContext) -> WebIdlResult<u32> {
     // SAFETY: The node is live, and the bindings run on the main thread.
     Ok(unsafe { dom_bindings::child_element_count(this.cell()) })
+}
+
+/// https://dom.spec.whatwg.org/#dom-nonelementparentnode-getelementbyid
+#[inline(always)]
+pub(crate) fn get_element_by_id(
+    this: &DomNode,
+    _: &mut CallContext,
+    element_id: Utf16String,
+) -> WebIdlResult<Option<DomNode>> {
+    // SAFETY: The node is live, and the bindings run on the main thread.
+    Ok(unsafe { dom_bindings::get_element_by_id(this.cell(), &element_id) }.map(node_of))
 }
 
 /// https://dom.spec.whatwg.org/#dom-nondocumenttypechildnode-previouselementsibling

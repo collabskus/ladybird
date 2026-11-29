@@ -13,17 +13,21 @@ use ak::Utf16String;
 use libjs_rust::api::{MarkedVec, Trace, Vm};
 use liburl_rust::origin::{Host, Origin};
 use liburl_rust::{FfiOrigin, FfiUrlHost, Url};
+use libweb_rust::dom::bindings::{
+    self as dom_bindings, AdoptNodeError, CreateCDATASectionError, CreateProcessingInstructionError,
+};
 use libweb_rust::web_animations::TimelineRecordRef;
 
+use super::node::node_of;
 pub(crate) use super::node::{
-    append, child_element_count, first_element_child, last_element_child, prepend, replace_children,
+    append, child_element_count, first_element_child, get_element_by_id, last_element_child, prepend, replace_children,
 };
 use crate::animations::animation::AnyAnimation;
 use crate::animations::animation_timeline::{AnyAnimationTimeline, timeline_object_of_record};
 use crate::animations::document_or_shadow_root;
 use crate::animations::document_timeline::DocumentTimeline;
 use crate::bindings::cpp_cell::{CppCell, LentCppCell, WeakCppCell, cpp_class};
-use crate::bindings::dom_node::DomNode;
+use crate::bindings::dom_node::{DomNode, dom_exception, validate_and_extract_exception};
 use crate::bindings::interface::{Ref, cell_from_abi, cell_into_abi};
 use crate::bindings::{CallContext, WebIdlResult};
 use crate::html::navigable::CppNavigable;
@@ -271,4 +275,121 @@ pub(crate) fn get_animations<'vm>(
     cx: &mut CallContext<'vm>,
 ) -> WebIdlResult<MarkedVec<'vm, AnyAnimation>> {
     document_or_shadow_root::get_animations(this, cx)
+}
+
+/// https://dom.spec.whatwg.org/#dom-document-doctype
+#[inline(always)]
+pub(crate) fn doctype(this: &DomNode, _: &mut CallContext) -> WebIdlResult<Option<DomNode>> {
+    // SAFETY: The node is a live document, and the bindings run on the main thread.
+    Ok(unsafe { dom_bindings::doctype(this.cell()) }.map(node_of))
+}
+
+/// https://dom.spec.whatwg.org/#dom-document-documentelement
+#[inline(always)]
+pub(crate) fn document_element(this: &DomNode, _: &mut CallContext) -> WebIdlResult<Option<DomNode>> {
+    // SAFETY: The node is a live document, and the bindings run on the main thread.
+    Ok(unsafe { dom_bindings::document_element(this.cell()) }.map(node_of))
+}
+
+/// https://dom.spec.whatwg.org/#dom-document-createdocumentfragment
+#[inline(always)]
+pub(crate) fn create_document_fragment(this: &DomNode, _: &mut CallContext) -> WebIdlResult<DomNode> {
+    // SAFETY: The node is a live document, and the bindings run on the main thread.
+    Ok(node_of(unsafe { dom_bindings::create_document_fragment(this.cell()) }))
+}
+
+/// https://dom.spec.whatwg.org/#dom-document-createtextnode
+#[inline(always)]
+pub(crate) fn create_text_node(this: &DomNode, _: &mut CallContext, data: Utf16String) -> WebIdlResult<DomNode> {
+    // SAFETY: The node is a live document, and the bindings run on the main thread.
+    Ok(node_of(unsafe { dom_bindings::create_text_node(this.cell(), data) }))
+}
+
+/// https://dom.spec.whatwg.org/#dom-document-createcdatasection
+#[inline(always)]
+pub(crate) fn create_cdata_section(this: &DomNode, _: &mut CallContext, data: Utf16String) -> WebIdlResult<DomNode> {
+    // SAFETY: The node is a live document, and the bindings run on the main thread.
+    match unsafe { dom_bindings::create_cdata_section(this.cell(), data) } {
+        Ok(section) => Ok(node_of(section)),
+        Err(CreateCDATASectionError::IsAnHTMLDocument) => Err(dom_exception(
+            "NotSupportedError",
+            "This operation is not supported for HTML documents",
+        )),
+        Err(CreateCDATASectionError::InvalidData) => {
+            Err(dom_exception("InvalidCharacterError", "String may not contain ']]>'"))
+        }
+    }
+}
+
+/// https://dom.spec.whatwg.org/#dom-document-createcomment
+#[inline(always)]
+pub(crate) fn create_comment(this: &DomNode, _: &mut CallContext, data: Utf16String) -> WebIdlResult<DomNode> {
+    // SAFETY: The node is a live document, and the bindings run on the main thread.
+    Ok(node_of(unsafe { dom_bindings::create_comment(this.cell(), data) }))
+}
+
+/// https://dom.spec.whatwg.org/#dom-document-createprocessinginstruction
+#[inline(always)]
+pub(crate) fn create_processing_instruction(
+    this: &DomNode,
+    _: &mut CallContext,
+    target: Utf16String,
+    data: Utf16String,
+) -> WebIdlResult<DomNode> {
+    // SAFETY: The node is a live document, and the bindings run on the main thread.
+    match unsafe { dom_bindings::create_processing_instruction(this.cell(), &target, data) } {
+        Ok(processing_instruction) => Ok(node_of(processing_instruction)),
+        Err(CreateProcessingInstructionError::InvalidTarget) => Err(dom_exception(
+            "InvalidCharacterError",
+            "Invalid character in target name.",
+        )),
+        Err(CreateProcessingInstructionError::InvalidData) => {
+            Err(dom_exception("InvalidCharacterError", "String may not contain '?>'"))
+        }
+    }
+}
+
+/// https://dom.spec.whatwg.org/#dom-document-adoptnode
+#[inline(always)]
+pub(crate) fn adopt_node(this: &DomNode, _: &mut CallContext, node: DomNode) -> WebIdlResult<DomNode> {
+    // SAFETY: The nodes are live, this is a document, and the bindings run on the main thread.
+    match unsafe { dom_bindings::adopt_node(this.cell(), node.cell()) } {
+        Ok(()) => Ok(node),
+        Err(AdoptNodeError::IsADocument) => Err(dom_exception(
+            "NotSupportedError",
+            "Cannot adopt a document into a document",
+        )),
+        Err(AdoptNodeError::IsAShadowRoot) => Err(dom_exception(
+            "HierarchyRequestError",
+            "Cannot adopt a shadow root into a document",
+        )),
+    }
+}
+
+/// https://dom.spec.whatwg.org/#dom-document-createattribute
+#[inline(always)]
+pub(crate) fn create_attribute(this: &DomNode, _: &mut CallContext, local_name: Utf16String) -> WebIdlResult<DomNode> {
+    // SAFETY: The node is a live document, and the bindings run on the main thread.
+    match unsafe { dom_bindings::create_attribute(this.cell(), &local_name) } {
+        Some(attr) => Ok(node_of(attr)),
+        None => Err(dom_exception(
+            "InvalidCharacterError",
+            "Invalid character in attribute name.",
+        )),
+    }
+}
+
+/// https://dom.spec.whatwg.org/#dom-document-createattributens
+#[inline(always)]
+pub(crate) fn create_attribute_ns(
+    this: &DomNode,
+    _: &mut CallContext,
+    namespace: Option<Utf16String>,
+    qualified_name: Utf16String,
+) -> WebIdlResult<DomNode> {
+    // SAFETY: The node is a live document, and the bindings run on the main thread.
+    match unsafe { dom_bindings::create_attribute_ns(this.cell(), namespace.as_ref(), &qualified_name) } {
+        Ok(attr) => Ok(node_of(attr)),
+        Err(error) => Err(validate_and_extract_exception(error)),
+    }
 }
