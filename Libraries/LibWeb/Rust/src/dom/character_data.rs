@@ -33,7 +33,6 @@ use super::range::adjust_live_ranges_for_normalize;
 use super::range::adjust_live_ranges_for_replaced_data;
 use super::range::adjust_live_ranges_for_split_text;
 use super::remove::remove;
-use super::rooted_nodes::RootedNodeListCore;
 use super::rooted_nodes::RootedNodes;
 use super::strings::BorrowedString;
 use super::strings::StringField;
@@ -254,7 +253,19 @@ pub unsafe extern "C" fn rust_dom_substring_data(node: &NodeCell, offset: usize,
     let main_thread = unsafe { main_thread() };
     // SAFETY: The node is live.
     let node = unsafe { NodeRef::from_cell(node, &main_thread) };
-    let data = node.read(&main_thread).data();
+    substring_data(&main_thread, node, offset, count).map_or(0, ak::Utf16String::into_raw)
+}
+
+/// "Substring data" of the CharacterData node with `offset` and `count`, or none where it throws an "IndexSizeError"
+/// DOMException.
+/// https://dom.spec.whatwg.org/#concept-cd-substring
+pub(super) fn substring_data(
+    main_thread: &MainThread<'_>,
+    node: NodeRef,
+    offset: usize,
+    count: usize,
+) -> Option<ak::Utf16String> {
+    let data = node.read(main_thread).data();
     let units = data.units();
 
     // 1. Let length be node's length.
@@ -262,10 +273,10 @@ pub unsafe extern "C" fn rust_dom_substring_data(node: &NodeCell, offset: usize,
 
     // 2. If offset is greater than length, then throw an "IndexSizeError" DOMException.
     if offset > length {
-        return 0;
+        return None;
     }
 
-    substring_of_data(data, offset, count).into_raw()
+    Some(substring_of_data(data, offset, count))
 }
 
 /// Steps 3 and 4 of "substring data" of the data `data` with `offset`, which is at most its length, and `count`.
@@ -394,7 +405,7 @@ fn length_of(main_thread: &MainThread<'_>, node: NodeRef) -> usize {
 
 /// https://dom.spec.whatwg.org/#dom-node-normalize
 /// `nodes` is an empty list that holds the descendant exclusive Text nodes, which the steps remove from their trees.
-fn normalize(main_thread: &mut MainThread<'_>, this: NodeRef, nodes: &mut RootedNodes<'_>) {
+pub(super) fn normalize(main_thread: &mut MainThread<'_>, this: NodeRef, nodes: &mut RootedNodes<'_>) {
     // The normalize() method steps are to run these steps for each descendant exclusive Text node node of this:
     // NB: The nodes are collected first, as the steps change the tree.
     let mut current = this.first_child();
@@ -473,37 +484,8 @@ fn normalize(main_thread: &mut MainThread<'_>, this: NodeRef, nodes: &mut Rooted
     }
 }
 
-/// Runs normalize() for `node`, with `nodes`, the core of an empty DOM::RootedNodeList that the caller makes for the
-/// call.
-/// https://dom.spec.whatwg.org/#dom-node-normalize
-///
-/// # Safety
-///
-/// The node must be live, `nodes` the core of a DOM::RootedNodeList that lives for the call, and the call must be made
-/// on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_dom_normalize(node: &NodeCell, nodes: &RootedNodeListCore) {
-    // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
-    // SAFETY: The node is live.
-    let node = unsafe { NodeRef::from_cell(node, &main_thread) };
-    // SAFETY: The list lives for the call, and only this code uses it.
-    let mut nodes = unsafe { RootedNodes::from_core(nodes) };
-    normalize(&mut main_thread, node, &mut nodes);
-}
-
-/// The raw word of a reference to the string of the Text node's wholeText, which passes to the caller.
 /// https://dom.spec.whatwg.org/#dom-text-wholetext
-///
-/// # Safety
-///
-/// The node must be a live Text node, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_dom_whole_text(node: &NodeCell) -> usize {
-    // SAFETY: Guaranteed by the caller.
-    let main_thread = unsafe { main_thread() };
-    // SAFETY: The node is live.
-    let node = unsafe { NodeRef::from_cell(node, &main_thread) };
+pub(super) fn whole_text(main_thread: &MainThread<'_>, node: NodeRef) -> ak::Utf16String {
     // The wholeText getter steps are to return the concatenation of the data of the contiguous Text nodes of this, in
     // tree order.
     // https://dom.spec.whatwg.org/#contiguous-text-nodes
@@ -519,5 +501,5 @@ pub unsafe extern "C" fn rust_dom_whole_text(node: &NodeCell) -> usize {
         current = node.next_sibling().filter(|node| is_text(*node));
         Some(node)
     });
-    concatenated_data(&main_thread, nodes).into_raw()
+    concatenated_data(main_thread, nodes)
 }

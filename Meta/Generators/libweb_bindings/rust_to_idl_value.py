@@ -24,6 +24,7 @@ from Generators.libweb_bindings.rust_types import UnsupportedByRustBindings
 from Generators.libweb_bindings.rust_types import cpp_interface
 from Generators.libweb_bindings.rust_types import cpp_interface_name_constant
 from Generators.libweb_bindings.rust_types import dictionary_holds_sequence_of_cells
+from Generators.libweb_bindings.rust_types import dom_node_interface
 from Generators.libweb_bindings.rust_types import holds_cells
 from Generators.libweb_bindings.rust_types import inheriting_interfaces
 from Generators.libweb_bindings.rust_types import is_callback_interface
@@ -34,6 +35,7 @@ from Generators.libweb_bindings.rust_types import is_sequence_of_cells
 from Generators.libweb_bindings.rust_types import is_unnamed_union_of_cpp_interfaces
 from Generators.libweb_bindings.rust_types import is_window_proxy
 from Generators.libweb_bindings.rust_types import member_other_than_undefined
+from Generators.libweb_bindings.rust_types import node_class_name
 from Generators.libweb_bindings.rust_types import resolved_dictionary
 from Generators.libweb_bindings.rust_types import runtime_union_type
 from Generators.libweb_bindings.rust_types import rust_any_interface_path
@@ -187,6 +189,9 @@ def rust_to_idl_value(
         return f"to_interface::<{rust_interface_path(interface)}>(vm, {value})"
     if is_window_proxy(idl_type):
         return f"to_window_proxy(vm, {value})"
+    interface = dom_node_interface(idl_type, context)
+    if interface is not None:
+        return f'to_dom_node(vm, {value}, NodeClassId::{node_class_name(interface, context)}, "{interface.name}")'
     interface = cpp_interface(idl_type, context)
     if interface is not None:
         return f'to_cpp_interface(vm, {value}, {cpp_interface_name_constant(interface)}, "{interface.name}")'
@@ -665,6 +670,14 @@ def write_union_from_js(out: TextIO, context: GenerationContext, union_type: IDL
                 )
                 continue
             interface = context.interfaces[interface_type.name]
+            if dom_node_interface(interface_type, context) is not None:
+                steps.append(
+                    f"""                if let Some(node) = DomNode::of_wrapper(&value.as_object(), NodeClassId::{node_class_name(interface, context)}) {{
+                    return Ok(Self::{rust_union_variant(interface_type)}(node));
+                }}
+"""
+                )
+                continue
             if rust_interface(interface_type, context) is not None and inheriting_interfaces(interface, context):
                 # NB: A wrapper of the interface wraps an object of the interface or of one that inherits from it,
                 #     which the variant holds as such.

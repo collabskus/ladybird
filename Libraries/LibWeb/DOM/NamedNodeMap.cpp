@@ -105,15 +105,15 @@ WebIDL::ExceptionOr<GC::Ptr<Attr>> NamedNodeMap::set_named_item(Attr& attribute)
 {
     // The setNamedItem(attr) and setNamedItemNS(attr) method steps are to return the result of setting an attribute
     // given attr and element.
-    TrustedTypesScope scope;
+    RustFFI::HookException exception {};
     GC::Ptr<Node> old_attribute;
-    switch (RustFFI::rust_dom_set_an_attribute(&associated_element(), &attribute, &scope, &old_attribute)) {
+    switch (RustFFI::rust_dom_set_an_attribute(&associated_element(), &attribute, &exception, &old_attribute)) {
     case RustFFI::SetAnAttributeResult::Done:
         return static_cast<Attr*>(old_attribute.ptr());
     case RustFFI::SetAnAttributeResult::InUseAttribute:
         return WebIDL::InUseAttributeError::create("Attribute must not already be in use"_utf16);
     case RustFFI::SetAnAttributeResult::Thrown:
-        return scope.exception.release_value();
+        return take_hook_exception(exception);
     }
     VERIFY_NOT_REACHED();
 }
@@ -150,24 +150,6 @@ void NamedNodeMap::move_attribute_nodes_to_document(Badge<Element>, Document& do
 {
     for (auto const& attribute : attribute_nodes())
         attribute->set_document(Badge<NamedNodeMap> {}, document);
-}
-
-// https://dom.spec.whatwg.org/#dom-element-removeattributenode
-WebIDL::ExceptionOr<GC::Ref<Attr>> NamedNodeMap::remove_attribute_node(GC::Ref<Attr> attr)
-{
-    // 1. If this’s attribute list does not contain attr, then throw a "NotFoundError" DOMException.
-    if (attr->owner_element() != &associated_element())
-        return WebIDL::NotFoundError::create("Attribute not found"_utf16);
-
-    auto index = associated_element().find_attribute_index_ns(attr->namespace_uri(), attr->local_name());
-    if (!index.has_value())
-        return WebIDL::NotFoundError::create("Attribute not found"_utf16);
-
-    // 2. Remove attr.
-    associated_element().remove_attribute_at(*index);
-
-    // 3. Return attr.
-    return attr;
 }
 
 }

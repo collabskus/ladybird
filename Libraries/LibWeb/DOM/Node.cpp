@@ -124,8 +124,7 @@ static_assert(sizeof(Node) == 96);
 
 // NB: libweb_rust follows the compressed node pointers of the cores with a copy of the heap region base of its own,
 //     which LibGC fills in before any node exists. See Rust/src/dom/node.rs.
-extern "C" FlatPtr rust_dom_heap_region_base;
-static GC::HeapRegionBaseCopyRegistration s_rust_dom_heap_region_base_registration { rust_dom_heap_region_base };
+static GC::HeapRegionBaseCopyRegistration s_rust_dom_heap_region_base_registration { *reinterpret_cast<FlatPtr*>(RustFFI::rust_dom_heap_region_base_copy()) };
 
 static bool final_direct_list_item_does_not_renumber_existing_content(Element const& list_item)
 {
@@ -361,9 +360,9 @@ WebIDL::ExceptionOr<void> Node::set_text_content(Optional<Utf16String> const& ma
     // NB: libweb_rust runs the setter steps, see Rust/src/dom/node_interface.rs, with the nodes that replacing all
     //     collects rooted by the list. Setting the value of an Attr node can throw.
     RootedNodeList nodes;
-    TrustedTypesScope scope;
-    if (!RustFFI::rust_dom_set_text_content(this, maybe_content.has_value() ? maybe_content->raw_identity() : 0, &nodes.core(), &scope))
-        return scope.exception.release_value();
+    RustFFI::HookException exception {};
+    if (!RustFFI::rust_dom_set_text_content(this, maybe_content.has_value() ? maybe_content->raw_identity() : 0, &nodes.core(), &exception))
+        return take_hook_exception(exception);
     return {};
 }
 
@@ -398,33 +397,12 @@ void Node::bump_character_data_version()
     RustFFI::rust_dom_bump_character_data_version(this);
 }
 
-// https://dom.spec.whatwg.org/#dom-node-normalize
-WebIDL::ExceptionOr<void> Node::normalize()
-{
-    // NB: libweb_rust runs the steps, see Rust/src/dom/character_data.rs. The list holds the descendant exclusive Text
-    //     nodes as the steps remove them.
-    RootedNodeList nodes;
-    RustFFI::rust_dom_normalize(this, &nodes.core());
-    return {};
-}
-
 // https://dom.spec.whatwg.org/#dom-node-nodevalue
 Optional<Utf16String> Node::node_value() const
 {
     // NB: libweb_rust runs the getter steps, see Rust/src/dom/node_interface.rs.
     if (auto raw = RustFFI::rust_dom_node_value(this))
         return Utf16String::adopt_raw(raw);
-    return {};
-}
-
-// https://dom.spec.whatwg.org/#ref-for-dom-node-nodevalue%E2%91%A0
-WebIDL::ExceptionOr<void> Node::set_node_value(Optional<Utf16String> const& maybe_value)
-{
-    // NB: libweb_rust runs the setter steps, see Rust/src/dom/node_interface.rs. Setting the value of an Attr node can
-    //     throw.
-    TrustedTypesScope scope;
-    if (!RustFFI::rust_dom_set_node_value(this, maybe_value.has_value() ? maybe_value->raw_identity() : 0, &scope))
-        return scope.exception.release_value();
     return {};
 }
 
@@ -474,6 +452,28 @@ bool Node::is_browsing_context_connected() const
     return is_connected() && document().browsing_context();
 }
 
+// NB: Rust lays out the slot, and C++ alone makes and destroys the exception in its storage.
+static_assert(sizeof(WebIDL::Exception) <= sizeof(RustFFI::HookException::storage));
+static_assert(alignof(WebIDL::Exception) <= alignof(RustFFI::HookException));
+
+void store_hook_exception(RustFFI::HookException& slot, WebIDL::Exception exception)
+{
+    VERIFY(!slot.holds_exception);
+    new (slot.storage) WebIDL::Exception(move(exception));
+    slot.holds_exception = true;
+}
+
+WebIDL::Exception take_hook_exception(RustFFI::HookException& slot)
+{
+    VERIFY(slot.holds_exception);
+    auto* stored_exception = reinterpret_cast<WebIDL::Exception*>(slot.storage);
+    auto exception = move(*stored_exception);
+    using StoredException = WebIDL::Exception;
+    stored_exception->~StoredException();
+    slot.holds_exception = false;
+    return exception;
+}
+
 // The exception libweb_rust's validity checks (see Rust/src/dom/pre_insert.rs) say to throw.
 WebIDL::ExceptionOr<void> throw_if_not_valid(RustFFI::PreInsertValidity validity)
 {
@@ -493,20 +493,6 @@ WebIDL::ExceptionOr<void> throw_if_not_valid(RustFFI::PreInsertValidity validity
         return WebIDL::SyntaxError::create("Unknown position. Must be one of 'beforebegin', 'afterbegin', 'beforeend' or 'afterend'"_utf16);
     }
     VERIFY_NOT_REACHED();
-}
-
-WebIDL::ExceptionOr<void> Node::insert_nodes_or_strings(RustFFI::NodesOrStringsMethod method, ReadonlySpan<Variant<GC::Ref<Node>, Utf16String>> nodes)
-{
-    // NB: The nodes and strings stay alive and rooted in `nodes`, which the bindings hold, for as long as the call.
-    Vector<RustFFI::NodeOrString, 8> arguments;
-    arguments.ensure_capacity(nodes.size());
-    for (auto const& node_or_string : nodes) {
-        node_or_string.visit(
-            [&](GC::Ref<Node> const& node) { arguments.unchecked_append({ RustFFI::NodeOrStringKind::Node, bit_cast<size_t>(node.ptr()) }); },
-            [&](Utf16String const& string) { arguments.unchecked_append({ RustFFI::NodeOrStringKind::String, string.raw_identity() }); });
-    }
-    RootedNodeList list;
-    return throw_if_not_valid(RustFFI::rust_dom_insert_nodes_or_strings(this, method, arguments.data(), arguments.size(), &list.core()));
 }
 
 // https://dom.spec.whatwg.org/#concept-node-ensure-pre-insertion-validity
@@ -741,12 +727,12 @@ WebIDL::ExceptionOr<GC::Ref<Node>> Node::clone_node(GC::Ptr<Document> document, 
 
     // NB: libweb_rust runs the rest, see Rust/src/dom/clone.rs. The list holds the nodes whose children it clones,
     //     and their copies.
-    CloneScope scope { .fallback_registry = fallback_registry, .exception = {} };
+    RustFFI::HookException exception {};
     RootedNodeList copies;
     GC::Ptr<Node> copy;
-    TRY(throw_if_not_valid(RustFFI::rust_dom_clone_a_node(this, document.ptr(), subtree, parent.ptr(), &scope, fallback_registry != nullptr, &copies.core(), &copy)));
+    TRY(throw_if_not_valid(RustFFI::rust_dom_clone_a_node(this, document.ptr(), subtree, parent.ptr(), &exception, fallback_registry.ptr(), &copies.core(), &copy)));
     if (!copy)
-        return scope.exception.release_value();
+        return take_hook_exception(exception);
     return GC::Ref { *copy };
 }
 
@@ -997,17 +983,6 @@ WebIDL::ExceptionOr<GC::Ref<Node>> Node::clone_single_node(Document& document, G
 
     // 7. Return copy.
     return GC::Ref { *copy };
-}
-
-// https://dom.spec.whatwg.org/#dom-node-clonenode
-WebIDL::ExceptionOr<GC::Ref<Node>> Node::clone_node(bool subtree)
-{
-    // 1. If this is a shadow root, then throw a "NotSupportedError" DOMException.
-    if (is<ShadowRoot>(*this))
-        return WebIDL::NotSupportedError::create("Cannot clone shadow root"_utf16);
-
-    // 2. Return the result of cloning a node given this with subtree set to subtree.
-    return clone_node(nullptr, subtree);
 }
 
 void Node::set_document(Badge<Document, NamedNodeMap>, Document& document)
@@ -1953,24 +1928,6 @@ WebIDL::ExceptionOr<void> Node::replace_with_html(Utf16String const& html, Bindi
     return HTML::filter_and_replace_with_html(*parent, *this, html.utf16_view(), &options, HTML::FragmentParserMode::Safe);
 }
 
-// https://dom.spec.whatwg.org/#dom-node-issamenode
-bool Node::is_same_node(GC::Ptr<Node const> other_node) const
-{
-    // The isSameNode(otherNode) method steps are to return true if otherNode is this; otherwise false.
-    return GC::Ref { *this } == other_node;
-}
-
-// https://dom.spec.whatwg.org/#dom-node-isequalnode
-bool Node::is_equal_node(GC::Ptr<Node const> other_node) const
-{
-    // The isEqualNode(otherNode) method steps are to return true if otherNode is non-null and this equals otherNode; otherwise false.
-    if (!other_node)
-        return false;
-
-    // NB: libweb_rust runs the algorithm, see Rust/src/dom/queries.rs.
-    return RustFFI::rust_dom_is_equal_node(this, other_node.ptr());
-}
-
 Vector<Utf16FlyString> Node::get_in_scope_prefixes() const
 {
     // https://html.spec.whatwg.org/multipage/xhtml.html#parsing-xhtml-fragments
@@ -2065,13 +2022,6 @@ Optional<Utf16String> Node::locate_a_namespace(Optional<Utf16View> prefix) const
 }
 
 // https://dom.spec.whatwg.org/#dom-node-lookupnamespaceuri
-Optional<Utf16String> Node::lookup_namespace_uri(Optional<Utf16String> const& prefix) const
-{
-    if (prefix.has_value())
-        return lookup_namespace_uri(prefix->utf16_view());
-    return lookup_namespace_uri(Optional<Utf16View> {});
-}
-
 Optional<Utf16String> Node::lookup_namespace_uri(Optional<Utf16View> prefix) const
 {
     // 1. If prefix is the empty string, then set it to null.
@@ -2082,33 +2032,7 @@ Optional<Utf16String> Node::lookup_namespace_uri(Optional<Utf16View> prefix) con
     return locate_a_namespace(prefix);
 }
 
-// https://dom.spec.whatwg.org/#dom-node-lookupprefix
-Optional<Utf16String> Node::lookup_prefix(Optional<Utf16String> const& namespace_) const
-{
-    if (namespace_.has_value())
-        return lookup_prefix(namespace_->utf16_view());
-    return lookup_prefix(Optional<Utf16View> {});
-}
-
-Optional<Utf16String> Node::lookup_prefix(Optional<Utf16View> namespace_) const
-{
-    // 1. If namespace is null or the empty string, then return null.
-    if (!namespace_.has_value() || namespace_->is_empty())
-        return {};
-
-    // NB: libweb_rust runs step 2, see Rust/src/dom/queries.rs.
-    auto namespace_string = Utf16String::from_utf16(*namespace_);
-    return located_namespace(RustFFI::rust_dom_lookup_prefix(this, namespace_string.raw_identity()));
-}
-
 // https://dom.spec.whatwg.org/#dom-node-isdefaultnamespace
-bool Node::is_default_namespace(Optional<Utf16String> const& namespace_) const
-{
-    if (namespace_.has_value())
-        return is_default_namespace(namespace_->utf16_view());
-    return is_default_namespace(Optional<Utf16View> {});
-}
-
 bool Node::is_default_namespace(Optional<Utf16View> namespace_) const
 {
     // 1. If namespace is the empty string, then set it to null.
@@ -2145,11 +2069,6 @@ GC::Ref<Node> Node::get_root_node(RootNodeComposed composed)
 {
     // NB: libweb_rust runs the method steps, see Rust/src/dom/node_interface.rs.
     return const_cast<Node&>(*RustFFI::rust_dom_get_root_node(this, composed == RootNodeComposed::Yes));
-}
-
-GC::Ref<Node> Node::get_root_node(Bindings::GetRootNodeOptions const& options)
-{
-    return get_root_node(options.composed ? RootNodeComposed::Yes : RootNodeComposed::No);
 }
 
 Utf16String Node::debug_description() const
@@ -3232,11 +3151,11 @@ public:
     }
 
     // https://dom.spec.whatwg.org/#clone-a-single-node
-    static bool clone_single_node(CloneScope* scope, Node* document, Node* node, bool uses_fallback_registry, bool subtree, GC::Ptr<Node>* copy)
+    static bool clone_single_node(RustFFI::HookException* exception, Node* document, Node* node, HTML::CustomElementRegistry* fallback_registry, bool subtree, GC::Ptr<Node>* copy)
     {
-        auto result = node->clone_single_node(as<Document>(*document), uses_fallback_registry ? scope->fallback_registry : nullptr);
+        auto result = node->clone_single_node(as<Document>(*document), fallback_registry);
         if (result.is_error()) {
-            scope->exception = result.release_error();
+            store_hook_exception(*exception, result.release_error());
             return false;
         }
         *copy = result.value();
@@ -3247,13 +3166,13 @@ public:
         // 3. Run any cloning steps defined for node in other applicable specifications and pass node, copy, and subtree
         //    as parameters.
         if (auto cloned = node->cloned(**copy, subtree); cloned.is_error()) {
-            scope->exception = cloned.release_error();
+            store_hook_exception(*exception, cloned.release_error());
             return false;
         }
         return true;
     }
 
-    static bool run_element_cloning_steps(CloneScope* scope, Node* node, Node* copy, bool subtree)
+    static bool run_element_cloning_steps(RustFFI::HookException* exception, Node* node, Node* copy, bool subtree)
     {
         // https://dom.spec.whatwg.org/#clone-a-single-node
         // INTEROP: The copy takes the inline style declarations of node instead of having Content Security Policy
@@ -3264,14 +3183,14 @@ public:
         // 3. Run any cloning steps defined for node in other applicable specifications and pass node, copy, and subtree
         //    as parameters.
         if (auto cloned = node->cloned(*copy, subtree); cloned.is_error()) {
-            scope->exception = cloned.release_error();
+            store_hook_exception(*exception, cloned.release_error());
             return false;
         }
         return true;
     }
 
     // https://dom.spec.whatwg.org/#concept-node-clone
-    static bool attach_shadow_root_copy(CloneScope* scope, Node* node, Node* copy, GC::Ptr<Node>* shadow_root_copy)
+    static bool attach_shadow_root_copy(RustFFI::HookException* exception, Node* node, Node* copy, GC::Ptr<Node>* shadow_root_copy)
     {
         // 6. If node is an element, node is a shadow host, and node’s shadow root’s clonable is true:
         auto& node_element = static_cast<Element&>(*node);
@@ -3294,7 +3213,7 @@ public:
         // 4. Attach a shadow root with copy, node’s shadow root’s mode, true, node’s shadow root’s serializable,
         //    node’s shadow root’s delegates focus, node’s shadow root’s slot assignment, and shadowRootRegistry.
         if (auto attached = copy_element.attach_a_shadow_root(node_element.shadow_root()->mode(), true, node_element.shadow_root()->serializable(), node_element.shadow_root()->delegates_focus(), node_element.shadow_root()->slot_assignment(), shadow_root_registry); attached.is_error()) {
-            scope->exception = attached.release_error();
+            store_hook_exception(*exception, attached.release_error());
             return false;
         }
 
@@ -3566,6 +3485,7 @@ static constexpr RustFFI::DomHooks s_rust_dom_hooks {
     .selection_range = RustCharacterDataHooks::selection_range,
     .custom_element_definition_disables_shadow = RustDOMHooks::custom_element_definition_disables_shadow,
     .construct_shadow_root = RustDOMHooks::construct_shadow_root,
+    .drop_hook_exception = [](RustFFI::HookException* exception) { (void)take_hook_exception(*exception); },
 };
 
 static struct RustDOMHooksRegistration {

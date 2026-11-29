@@ -8,6 +8,8 @@
 import re
 
 from collections.abc import Iterable
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
 from typing import FrozenSet
@@ -47,6 +49,7 @@ SUPPORTED_TYPE_EXTENDED_ATTRIBUTES = {
     "AllowResizable",
     "Clamp",
     "EnforceRange",
+    "FlyString",
     "LegacyNullToEmptyString",
 }
 
@@ -81,7 +84,15 @@ RUNTIME_UNION_TYPES = {"ArrayBufferView": "ArrayBufferView", "BufferSource": "Bu
 
 # The unions that no typedef names and more than one interface's IDL uses, whose enums the bindings runtime defines,
 # by their type name.
-SHARED_UNNAMED_UNIONS = {"DOMStringOrDOMStringSequence": "crate::bindings::conversions"}
+SHARED_UNNAMED_UNIONS = {
+    "DOMStringOrDOMStringSequence": "crate::bindings::conversions",
+    "NodeOrDOMString": "crate::bindings::dom_node",
+}
+
+# The shared unions whose node members the bindings always hold as DomNode handles (see dom_node_handles()). The IDL
+# uses each only for parameters, whose nodes the arguments of the call keep alive, so a Vec of them hides no cell from
+# the collector that it would otherwise reach only through the Vec.
+DOM_NODE_HANDLE_UNIONS = {"NodeOrDOMString"}
 
 DECIMAL_LITERAL = re.compile(r"-?[0-9]+(\.[0-9]+)?([eE][-+]?[0-9]+)?")
 
@@ -189,6 +200,55 @@ def cpp_ancestor(interface: Interface, context: GenerationContext) -> Optional[I
     while ancestor is not None and is_implemented_in_rust(ancestor):
         ancestor = context.interfaces.get(ancestor.parent_name)
     return ancestor
+
+
+def node_class_name(interface: Optional[Interface], context: GenerationContext) -> Optional[str]:
+    """The name of the DOM::NodeClassId of the nodes of the interface, if it is Node or inherits from it: the C++
+    class of an interface's nodes has the interface's name (DOM/NodeClasses.json)."""
+    ancestor = interface
+    while ancestor is not None:
+        if ancestor.name == "Node":
+            assert interface is not None
+            return interface.name
+        ancestor = context.interfaces.get(ancestor.parent_name)
+    return None
+
+
+# Whether the bindings being written hold the nodes of the node interfaces as DomNode handles, which they do in the
+# bindings of the members of a node interface that are implemented in Rust (see dom_node_handles()).
+_holds_dom_node_handles = False
+
+
+@contextmanager
+def dom_node_handles() -> Iterator[None]:
+    """While the bindings of the members of a node interface are written, the values of a node interface are
+    DomNode handles, the nodes themselves, rather than wrappers that only C++ can look behind."""
+    global _holds_dom_node_handles
+    previous = _holds_dom_node_handles
+    _holds_dom_node_handles = True
+    try:
+        yield
+    finally:
+        _holds_dom_node_handles = previous
+
+
+def dom_node_interface(idl_type: IDLType, context: GenerationContext) -> Optional[Interface]:
+    """The node interface that the type names, if the bindings being written hold its nodes as DomNode handles."""
+    if not _holds_dom_node_handles:
+        return None
+    interface = cpp_interface(idl_type, context)
+    if interface is None or node_class_name(interface, context) is None:
+        return None
+    return interface
+
+
+def is_dom_node_handle_union(idl_type: IDLType, context: GenerationContext) -> bool:
+    """Whether the type is one of DOM_NODE_HANDLE_UNIONS."""
+    return (
+        isinstance(idl_type, IDLUnionType)
+        and not union_typedef_names(idl_type, context)
+        and idl_type_name(idl_type.without_nullable(), str(idl_type), context) in DOM_NODE_HANDLE_UNIONS
+    )
 
 
 def resolved_dictionary(idl_type: IDLType, context: GenerationContext) -> Optional[Dictionary]:
@@ -491,6 +551,12 @@ def rust_type(idl_type: IDLType, context: GenerationContext, what: str, is_resul
                 raise UnsupportedByRustBindings(f"{what} has a record with keys of the type {key_type}")
             return f"Vec<({rust_type(key_type, context, what)}, {rust_type(value_type, context, what)})>"
         raise UnsupportedByRustBindings(f"{what} has the type {idl_type}, which the Rust bindings do not convert yet")
+    if "FlyString" in idl_type.extended_attributes:
+        # NB: A [FlyString] string that the implementation returns converts through the VM's cache of JS strings for
+        #     interned strings, as in the C++ bindings.
+        if name != "DOMString" or not is_result:
+            raise UnsupportedByRustBindings(f"{what} is [FlyString], which only a DOMString result may be")
+        return "Utf16FlyString"
     if name in PLAIN_DATA_TYPES:
         return PLAIN_DATA_TYPES[name]
     if name == "any":
@@ -517,6 +583,8 @@ def rust_type(idl_type: IDLType, context: GenerationContext, what: str, is_resul
             #     that an implementation returns is one of exactly the interface, whose cell it created.
             return rust_any_interface_path(interface)
         return f"Ref<{rust_interface_path(interface)}>"
+    if dom_node_interface(idl_type, context) is not None:
+        return "DomNode"
     if (
         is_window_proxy(idl_type)
         or cpp_interface(idl_type, context) is not None
@@ -561,6 +629,9 @@ def holds_cells(
             # NB: The bindings runtime defines the types of its unions by hand, so nothing checks them against the
             #     members of the unions.
             return True
+        if is_dom_node_handle_union(idl_type, context):
+            # NB: See DOM_NODE_HANDLE_UNIONS.
+            return False
         return any_holds_cells(idl_type.flattened_member_types())
     if isinstance(idl_type, IDLParameterizedType):
         if idl_type.name in ("sequence", "FrozenArray", "record"):

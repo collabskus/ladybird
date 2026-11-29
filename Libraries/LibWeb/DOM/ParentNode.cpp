@@ -79,11 +79,6 @@ GC::Ptr<Element> ParentNode::first_element_child()
     return first_child_of_type<Element>();
 }
 
-GC::Ptr<Element> ParentNode::last_element_child()
-{
-    return last_child_of_type<Element>();
-}
-
 // https://dom.spec.whatwg.org/#dom-parentnode-childelementcount
 u32 ParentNode::child_element_count() const
 {
@@ -188,24 +183,6 @@ GC::Ref<HTMLCollection> ParentNode::get_elements_by_tag_name_ns(Optional<Utf16Fl
             .name = move(namespace_),
             .other_name = local_name,
         });
-}
-
-// https://dom.spec.whatwg.org/#dom-parentnode-prepend
-WebIDL::ExceptionOr<void> ParentNode::prepend(ReadonlySpan<Variant<GC::Ref<Node>, Utf16String>> const& nodes)
-{
-    return insert_nodes_or_strings(RustFFI::NodesOrStringsMethod::Prepend, nodes);
-}
-
-// https://dom.spec.whatwg.org/#dom-parentnode-append
-WebIDL::ExceptionOr<void> ParentNode::append(ReadonlySpan<Variant<GC::Ref<Node>, Utf16String>> const& nodes)
-{
-    return insert_nodes_or_strings(RustFFI::NodesOrStringsMethod::Append, nodes);
-}
-
-// https://dom.spec.whatwg.org/#dom-parentnode-replacechildren
-WebIDL::ExceptionOr<void> ParentNode::replace_children(ReadonlySpan<Variant<GC::Ref<Node>, Utf16String>> const& nodes)
-{
-    return insert_nodes_or_strings(RustFFI::NodesOrStringsMethod::ReplaceChildren, nodes);
 }
 
 // NB: ParentNode::move_before() is defined in Node.cpp.

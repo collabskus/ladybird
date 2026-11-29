@@ -131,7 +131,7 @@ fn compare_tree_positions(node1: NodeRef, node2: NodeRef, attr1: bool, attr2: bo
 }
 
 /// https://dom.spec.whatwg.org/#dom-node-comparedocumentposition
-fn compare_document_position(this: NodeRef, other: NodeRef) -> u16 {
+pub(super) fn compare_document_position(this: NodeRef, other: NodeRef) -> u16 {
     // The compareDocumentPosition(other) method steps are:
 
     // 1. If this is other, then return zero.
@@ -572,7 +572,7 @@ impl LocatedNamespace {
 }
 
 /// https://infra.spec.whatwg.org/#xmlns-namespace
-const XMLNS_NAMESPACE: &str = "http://www.w3.org/2000/xmlns/";
+pub(super) const XMLNS_NAMESPACE: &str = "http://www.w3.org/2000/xmlns/";
 
 /// The element whose namespaces a lookup on `node` looks at, as the algorithms switch on the interface `node`
 /// implements: the element itself, a document's document element, an Attr node's element, none for a doctype or a
@@ -598,7 +598,7 @@ fn element_to_look_up_on(node: NodeRef) -> Option<NodeRef> {
 }
 
 /// https://dom.spec.whatwg.org/#locate-a-namespace
-fn locate_a_namespace(node: NodeRef, prefix: Option<BorrowedString>) -> LocatedNamespace {
+pub(super) fn locate_a_namespace(node: NodeRef, prefix: Option<BorrowedString>) -> LocatedNamespace {
     // To locate a namespace for a node using prefix, switch on the interface node implements:
     // NB: The interfaces but Element lead to an element, or to null, see element_to_look_up_on(). For an Attr node:
     //     1. If its element is null, then return null.
@@ -739,19 +739,7 @@ pub unsafe extern "C" fn rust_dom_locate_a_namespace(
 
 /// The result of lookupPrefix(namespace) on the node, for a namespace that is neither null nor the empty string.
 /// https://dom.spec.whatwg.org/#dom-node-lookupprefix
-///
-/// # Safety
-///
-/// The node must be live, `namespace_uri` the raw word of a live string, and the call must be made
-/// on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_dom_lookup_prefix(node: &NodeCell, namespace_uri: usize) -> LocatedNamespace {
-    // SAFETY: Guaranteed by the caller.
-    let main_thread = unsafe { main_thread() };
-    // SAFETY: The node is live.
-    let node = unsafe { NodeRef::from_cell(node, &main_thread) };
-    // SAFETY: The namespace is live for the call.
-    let namespace = unsafe { BorrowedString::from_raw(namespace_uri) };
+pub(super) fn lookup_prefix(node: NodeRef, namespace: BorrowedString) -> LocatedNamespace {
     // 2. Switch on the interface this implements:
     // NB: Each interface locates a namespace prefix for an element, or answers null, see element_to_look_up_on(). For
     //     an Attr node: Return the result of locating a namespace prefix for its element, if its element is non-null;
@@ -764,7 +752,7 @@ pub unsafe extern "C" fn rust_dom_lookup_prefix(node: &NodeCell, namespace_uri: 
 
 /// Whether `a` equals `b`.
 /// https://dom.spec.whatwg.org/#concept-node-equals
-fn equals(main_thread: &mut MainThread<'_>, a: NodeRef, b: NodeRef) -> bool {
+pub(super) fn equals(main_thread: &mut MainThread<'_>, a: NodeRef, b: NodeRef) -> bool {
     if a == b {
         return true;
     }
@@ -874,21 +862,6 @@ fn equals(main_thread: &mut MainThread<'_>, a: NodeRef, b: NodeRef) -> bool {
             _ => return false,
         }
     }
-}
-
-/// Whether the node equals `other`, which isEqualNode() answers for a non-null otherNode.
-/// https://dom.spec.whatwg.org/#dom-node-isequalnode
-///
-/// # Safety
-///
-/// The nodes must be live, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_dom_is_equal_node(node: &NodeCell, other: &NodeCell) -> bool {
-    // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
-    // SAFETY: The nodes are live.
-    let [node, other] = [node, other].map(|cell| unsafe { NodeRef::from_cell(cell, &main_thread) });
-    equals(&mut main_thread, node, other)
 }
 
 /// Whether the node is before `other` in tree order: in the same tree, and preceding it.

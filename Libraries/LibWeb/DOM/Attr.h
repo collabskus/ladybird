@@ -34,15 +34,9 @@ public:
     Utf16FlyString const& name() const { return m_attr_core.qualified_name.as_string(); }
 
     Utf16String value() const;
-    WebIDL::ExceptionOr<void> set_value(Utf16String value);
-    WebIDL::ExceptionOr<void> set_value(Utf16View value) { return set_value(Utf16String::from_utf16(value)); }
 
     Element* owner_element();
     Element const* owner_element() const;
-    static constexpr GC::MemberOffset owner_element_offset() { return GC_FIELD_OFFSET(Attr, m_attr_core.owner_element); }
-
-    // Always returns true: https://dom.spec.whatwg.org/#dom-attr-specified
-    constexpr bool specified() const { return true; }
 
 private:
     friend struct RustNodeObjectHooks;

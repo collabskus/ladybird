@@ -52,7 +52,6 @@ struct FfiBoxMarks;
 
 namespace Web::Bindings {
 
-struct GetRootNodeOptions;
 struct SetHTMLOptions;
 
 }
@@ -173,13 +172,12 @@ inline constexpr bool is_shell_of_rust_object = sizeof(T) == sizeof(RustObject) 
 // The DOMException that libweb_rust's answer `validity` says to throw, if any.
 WebIDL::ExceptionOr<void> throw_if_not_valid(RustFFI::PreInsertValidity validity);
 
-// The C++ state of cloning nodes, which libweb_rust's "clone a node" (see Rust/src/dom/clone.rs) hands to each of its
-// callbacks. It lives in the frame of the C++ function that calls into libweb_rust, below the Rust code.
-struct CloneScope {
-    GC::Ptr<HTML::CustomElementRegistry> fallback_registry;
-    // The exception a callback threw, which ends the clone.
-    Optional<WebIDL::Exception> exception;
-};
+// Puts the exception that a step of a DOM algorithm in libweb_rust threw into the slot that the caller of the algorithm
+// handed it, which holds none, see HookException in Rust/src/dom/hooks.rs.
+void store_hook_exception(RustFFI::HookException&, WebIDL::Exception);
+
+// Takes the exception out of the slot, which holds one.
+WEB_API WebIDL::Exception take_hook_exception(RustFFI::HookException&);
 
 class WEB_API Node : public EventTarget
     , public TreeNode<Node> {
@@ -314,7 +312,6 @@ public:
 
     WebIDL::ExceptionOr<GC::Ref<Node>> clone_node(GC::Ptr<Document> document = nullptr, bool subtree = false, GC::Ptr<Node> parent = nullptr, GC::Ptr<HTML::CustomElementRegistry> fallback_registry = nullptr) const;
     WebIDL::ExceptionOr<GC::Ref<Node>> clone_single_node(Document&, GC::Ptr<HTML::CustomElementRegistry> fallback_registry) const;
-    WebIDL::ExceptionOr<GC::Ref<Node>> clone_node(bool subtree);
 
     // NOTE: This is intended for the JS bindings.
     bool has_child_nodes() const { return has_children(); }
@@ -334,10 +331,7 @@ public:
     Optional<Utf16String> text_content() const;
     WebIDL::ExceptionOr<void> set_text_content(Optional<Utf16String> const&);
 
-    WebIDL::ExceptionOr<void> normalize();
-
     Optional<Utf16String> node_value() const;
-    WebIDL::ExceptionOr<void> set_node_value(Optional<Utf16String> const&);
 
     GC::Ptr<HTML::LocalNavigable> navigable() const;
 
@@ -411,10 +405,6 @@ public:
     Node const* parent_node() const { return parent(); }
 
     static constexpr GC::MemberOffset parent_node_offset() { return GC_FIELD_OFFSET(Node, m_core.parent); }
-    static constexpr GC::MemberOffset first_child_offset() { return GC_FIELD_OFFSET(Node, m_core.first_child); }
-    static constexpr GC::MemberOffset last_child_offset() { return GC_FIELD_OFFSET(Node, m_core.last_child); }
-    static constexpr GC::MemberOffset previous_sibling_offset() { return GC_FIELD_OFFSET(Node, m_core.previous_sibling); }
-    static constexpr GC::MemberOffset next_sibling_offset() { return GC_FIELD_OFFSET(Node, m_core.next_sibling); }
 
     GC::Ptr<Element> parent_element();
     GC::Ptr<Element const> parent_element() const;
@@ -548,18 +538,11 @@ public:
 
     void replace_all(GC::Ptr<Node>);
     void replace_all(GC::RootVector<GC::Ref<Node>>);
-    // Runs `method` of the ParentNode or ChildNode mixin, one that takes nodes and strings, on this with `nodes`.
-    // NB: libweb_rust runs the method steps, see Rust/src/dom/node_mixins.rs.
-    WebIDL::ExceptionOr<void> insert_nodes_or_strings(RustFFI::NodesOrStringsMethod method, ReadonlySpan<Variant<GC::Ref<Node>, Utf16String>> nodes);
 
     void string_replace_all(Utf16View);
     void string_replace_all(Utf16String);
 
-    bool is_same_node(GC::Ptr<Node const>) const;
-    bool is_equal_node(GC::Ptr<Node const>) const;
-
     GC::Ref<Node> get_root_node(RootNodeComposed = RootNodeComposed::No);
-    GC::Ref<Node> get_root_node(Bindings::GetRootNodeOptions const&);
 
     bool is_uninteresting_whitespace_node() const;
 
@@ -616,11 +599,7 @@ public:
     ErrorOr<Utf16String> accessible_description(Document const&) const;
 
     Optional<Utf16String> locate_a_namespace(Optional<Utf16View> prefix) const;
-    Optional<Utf16String> lookup_namespace_uri(Optional<Utf16String> const& prefix) const;
     Optional<Utf16String> lookup_namespace_uri(Optional<Utf16View> prefix) const;
-    Optional<Utf16String> lookup_prefix(Optional<Utf16String> const& namespace_) const;
-    Optional<Utf16String> lookup_prefix(Optional<Utf16View> namespace_) const;
-    bool is_default_namespace(Optional<Utf16String> const& namespace_) const;
     bool is_default_namespace(Optional<Utf16View> namespace_) const;
     Vector<Utf16FlyString> get_in_scope_prefixes() const;
 

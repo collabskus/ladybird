@@ -15,6 +15,7 @@
 #include <LibWeb/Bindings/RustSerialization.h>
 #include <LibWeb/Bindings/Wrappable.h>
 #include <LibWeb/Bindings/WrapperWorld.h>
+#include <LibWeb/ContentSecurityPolicy/Directives/Directive.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/DOM/DocumentObserver.h>
 #include <LibWeb/HTML/BrowsingContext.h>
@@ -101,8 +102,8 @@ JSCompletion web_bindings_invoke_callback_function(void* callback, bool has_this
 void web_bindings_invoke_callback_function_and_report(void* callback, ReadonlySpan<JSValue> arguments);
 JSObject* web_bindings_callback_function_callback(void* callback);
 void* web_bindings_invoke_promise_callback_function(void* callback, bool has_this_value, JSValue this_value, ReadonlySpan<JSValue> arguments);
-void web_bindings_push_element_queue();
-void web_bindings_pop_element_queue_and_invoke_reactions();
+HTML::CustomElementReactionsStack* web_bindings_push_element_queue();
+void web_bindings_pop_element_queue_and_invoke_reactions(HTML::CustomElementReactionsStack*);
 bool web_bindings_realm_is_window(void* realm);
 bool web_bindings_realm_is_secure_context(void* realm);
 bool web_bindings_realm_exposes_experimental_member(void* realm, ReadonlyBytes name);
@@ -155,10 +156,14 @@ GC::Cell* web_bindings_cell_of_wrapper(JSObject* wrapper);
 bool web_bindings_object_is_window_proxy(JSObject* object);
 JSObject* web_bindings_window_proxy_object_in_realm(JSObject* object, void* realm);
 JSObject* web_bindings_create_dom_exception(void* realm, ReadonlyBytes name, FlatPtr message);
+void* web_bindings_wrap_wrappable(void* realm, void* cell);
+bool web_bindings_a_require_trusted_types_for_directive_was_made();
+void* web_bindings_element_attribute_map(void* element);
+void* web_bindings_relevant_global_object_of_node_document(void* node);
 JSCompletion web_bindings_perform_a_security_check(void* realm, JSValue platform_object, ReadonlyBytes identifier, u8 type);
+JSCompletion web_bindings_throw_hook_exception(void* realm, DOM::RustFFI::HookException* exception);
 bool web_bindings_extract_an_origin(JSObject* object, void* ctx, void (*on_origin)(void*, URL::FFI::FfiOrigin const*));
 
-void* web_css_wrap_object(void* realm, void* cell);
 void* web_css_realm_document(void* realm);
 
 void* web_bindings_wrapper_world(void* realm, bool* is_main_world)
@@ -181,12 +186,28 @@ void web_bindings_set_rust_wrapper(void* realm, void* cell, JSObject* wrapper)
     host_defined_wrapper_world(*static_cast<JS::Realm*>(realm)).set_rust_wrapper(*static_cast<RustInterfaceCell*>(cell), host_object);
 }
 
-void* web_css_wrap_object(void* realm, void* cell)
+void* web_bindings_wrap_wrappable(void* realm, void* cell)
 {
     auto& js_realm = *static_cast<JS::Realm*>(realm);
     auto& wrappable = *static_cast<GCAllocatedWrappable*>(static_cast<GC::Cell*>(cell));
     auto wrapper = wrap(host_defined_wrapper_world(js_realm), js_realm, GC::Ref<Wrappable> { wrappable });
     return JS::HostABI::object_to_abi(wrapper.ptr());
+}
+
+bool web_bindings_a_require_trusted_types_for_directive_was_made()
+{
+    return ContentSecurityPolicy::Directives::Directive::a_require_trusted_types_for_directive_was_made();
+}
+
+void* web_bindings_element_attribute_map(void* element)
+{
+    return static_cast<DOM::Element*>(static_cast<GC::Cell*>(element))->attributes().ptr();
+}
+
+void* web_bindings_relevant_global_object_of_node_document(void* node)
+{
+    auto& document = static_cast<DOM::Node*>(static_cast<GC::Cell*>(node))->document();
+    return JS::HostABI::object_to_abi(&HTML::relevant_global_object(document));
 }
 
 void* web_css_realm_document(void* realm)
@@ -210,14 +231,22 @@ void web_bindings_report_an_exception(void* realm, JSValue exception)
     HTML::report_exception(JS::throw_completion(JS::HostABI::value_from_abi(exception)), *static_cast<JS::Realm*>(realm));
 }
 
-void web_bindings_push_element_queue()
+HTML::CustomElementReactionsStack* web_bindings_push_element_queue()
 {
-    main_thread_similar_origin_window_agent().custom_element_reactions_stack.element_queue_stack.append({});
+    auto& reactions_stack = main_thread_similar_origin_window_agent().custom_element_reactions_stack;
+    reactions_stack.element_queue_stack.append({});
+    return &reactions_stack;
 }
 
-void web_bindings_pop_element_queue_and_invoke_reactions()
+void web_bindings_pop_element_queue_and_invoke_reactions(HTML::CustomElementReactionsStack* reactions_stack)
 {
-    auto queue = main_thread_similar_origin_window_agent().custom_element_reactions_stack.element_queue_stack.take_last();
+    auto& element_queue_stack = reactions_stack->element_queue_stack;
+    // OPTIMIZATION: Invoking the custom element reactions in an empty queue does nothing.
+    if (element_queue_stack.last().is_empty()) {
+        element_queue_stack.take_last();
+        return;
+    }
+    auto queue = element_queue_stack.take_last();
     HTML::invoke_custom_element_reactions(queue);
 }
 
@@ -514,6 +543,13 @@ JSCompletion web_bindings_perform_a_security_check(void* realm, JSValue platform
     if (result.is_error())
         return JS::HostABI::throw_completion_to_abi(result.error().value());
     return JS::HostABI::normal_completion_to_abi(JS::HostABI::value_to_abi(JS::js_undefined()));
+}
+
+JSCompletion web_bindings_throw_hook_exception(void* realm, DOM::RustFFI::HookException* exception)
+{
+    auto& js_realm = *static_cast<JS::Realm*>(realm);
+    auto completion = WebIDL::exception_to_throw_completion(js_realm.vm(), js_realm, DOM::take_hook_exception(*exception));
+    return JS::HostABI::throw_completion_to_abi(completion.value());
 }
 
 // https://html.spec.whatwg.org/multipage/browsers.html#extract-an-origin

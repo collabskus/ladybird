@@ -15,7 +15,9 @@ pub use crate::console_log_level::ConsoleLogLevel;
 pub use crate::embedding::abi_types::{completion_into_abi, object_from_abi, vm_from_abi};
 pub use crate::embedding::host::host_function::HostFunction;
 pub use crate::embedding::host::host_module::{HostModule, host_class_of as host_module_class_of};
-pub use crate::embedding::host::host_object::{HostObject, host_class_of, host_data_of, is_host_instance_of};
+pub use crate::embedding::host::host_object::{
+    HostObject, host_class_of, host_data_of, is_host_instance_of, wrappable_of,
+};
 pub use crate::gc::class::ExternalMemorySize;
 pub use crate::gc::defer_gc::DeferGc;
 pub use crate::gc::embedder_cell::{EmbedderCell, EmbedderClass, EmbedderValue};
@@ -37,6 +39,7 @@ pub use crate::layout::host_class::{
     JSHostObjectHooks, JSModule, JSObject, JSPromiseCapability, JSPropertyDescriptor, JSPropertyKey, JSResolvedBinding,
     JSSetCacheMetadata, JSStringSink, JSVM, JSValue, JSValueSink,
 };
+pub use crate::layout::host_object::JS_HOST_OBJECT_WRAPPABLE_OFFSET;
 pub use crate::layout::value::Value;
 pub use crate::layout_forward::{RawNativeFunctionPointer, RawNativeFunctionResult};
 pub use crate::raw_native;
@@ -75,7 +78,9 @@ pub use crate::runtime::map_iterator::MapIterator;
 pub use crate::runtime::module::Module;
 pub use crate::runtime::module_environment::ModuleEnvironment;
 pub use crate::runtime::module_request::ModuleRequest;
-pub use crate::runtime::native_function::{NativeFunction, RawNativeFunction};
+pub use crate::runtime::native_function::{
+    DirectGetterConfiguration, DirectGetterFunction, NativeFunction, RawNativeFunction,
+};
 pub use crate::runtime::number_object::NumberObject;
 pub use crate::runtime::object::{IntegrityLevel, Object, PropertyKind, ShouldThrowExceptions};
 pub use crate::runtime::primitive_string::PrimitiveString;

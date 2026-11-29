@@ -64,10 +64,13 @@ from Generators.libweb_bindings.rust_types import CPP_PARENT_INTERFACES
 from Generators.libweb_bindings.rust_types import UnsupportedByRustBindings
 from Generators.libweb_bindings.rust_types import cpp_ancestor
 from Generators.libweb_bindings.rust_types import cpp_interface_name_constant
+from Generators.libweb_bindings.rust_types import dom_node_handles
 from Generators.libweb_bindings.rust_types import holds_cells
 from Generators.libweb_bindings.rust_types import inheriting_interfaces
+from Generators.libweb_bindings.rust_types import is_dom_node_handle_union
 from Generators.libweb_bindings.rust_types import is_implemented_in_rust
 from Generators.libweb_bindings.rust_types import is_promise_type
+from Generators.libweb_bindings.rust_types import node_class_name
 from Generators.libweb_bindings.rust_types import rust_implemented_members
 from Generators.libweb_bindings.rust_types import rust_interface_path
 from Generators.libweb_bindings.rust_types import rust_member_definition_entry_point
@@ -171,6 +174,10 @@ def check_interface_is_supported(interface: Interface, module: Module, context: 
     for other in inheriting_interfaces(interface, context):
         if not is_implemented_in_rust(other):
             fail(f"{other.name}, which is not implemented in Rust, inherits from it")
+
+    for attribute in interface.regular_attributes:
+        if "DirectGetter" in attribute.extended_attributes:
+            fail(f"its attribute {attribute.name} is [DirectGetter], which only a node interface's attribute can be")
 
     rust_members(interface)
 
@@ -769,7 +776,11 @@ def write_parameter_conversions(
                 parameter.type, parameter.extended_attributes, "argument", parameter.name, context, parameter_what
             )
             keeps_cells_alive = holds_cells(parameter.type, context)
-            storage = "MarkedVec::new(vm)" if keeps_cells_alive else "Vec::new()"
+            storage = (
+                "MarkedVec::new(vm)"
+                if keeps_cells_alive
+                else f"Vec::with_capacity(vm.argument_count().saturating_sub({index}))"
+            )
             mutability = "" if keeps_cells_alive else "mut "
             out.write(
                 f"""        let {mutability}{name} = {storage};
@@ -1214,7 +1225,8 @@ RUST_BINDINGS_IMPORTS = """    #![allow(unused_imports)]
     };
     use crate::bindings::interface::{
         Inherits, Interface, Ref, Wrapped, cell_class, construct_arguments, construct_wrapper, create_dictionary_object,
-        define_attribute, define_cached_attribute, define_constants, define_indexed_properties_iterator,
+        define_attribute, define_cached_attribute, define_constants, define_direct_getter_attribute,
+        define_indexed_properties_iterator,
         define_interface_object_properties, define_operation, define_to_string_tag, define_unimplemented_property,
         define_value_iterator_properties, entry_point_arguments, implementation_if, implementation_of,
         SecurityCheckType, prototype_from_new_target, realm_exposes_experimental_member, realm_is_secure_context,
@@ -1230,10 +1242,12 @@ RUST_BINDINGS_IMPORTS = """    #![allow(unused_imports)]
         values,
     };
     use crate::bindings::callback::{CallbackFunction, CallbackInterface, PromiseCallbackFunction};
+    use crate::bindings::dom_node::{DomNode, this_node, to_dom_node};
     use crate::bindings::event_target::{event_handler_attribute, set_event_handler_attribute};
     use crate::bindings::global_object::window_or_worker_global_scope_from_global_object;
     use crate::bindings::promise::{WebIdlPromise, create_rejected_promise};
     use crate::bindings::{CallContext, WebIdlResult, with_custom_element_reactions};
+    use libweb_rust::dom::node_class::NodeClassId;
 """
 
 
@@ -2694,6 +2708,8 @@ pub(crate) mod definitions {
 
     use crate::bindings::CallContext;
     use crate::bindings::callback::{CallbackFunction, CallbackInterface, PromiseCallbackFunction};
+    use crate::bindings::dom_node::DomNode;
+    use libweb_rust::dom::node_class::NodeClassId;
     use crate::bindings::conversions::{
         ArrayBufferView, BufferSource, BufferSourceRules, BufferSourceTypes, ByteString, CppInterface, EmptyDictionary, FromJs, ToJs, UsvString,
         buffer_source_if, dictionary_member, dictionary_object, enumeration_value_to_js, implements_cpp_interface,
@@ -2731,7 +2747,11 @@ pub(crate) mod definitions {
         write_any_interface_from_js(out, interface, context)
     for union_type, directions in usage.rust_unions.items():
         if directions.from_js:
-            write_union_from_js(out, context, union_type)
+            if is_dom_node_handle_union(union_type, context):
+                with dom_node_handles():
+                    write_union_from_js(out, context, union_type)
+            else:
+                write_union_from_js(out, context, union_type)
         if directions.to_js:
             write_union_to_js(out, context, union_type)
     out.write("}\n")
@@ -2767,26 +2787,31 @@ def write_rust_bindings(
 
 def write_rust_members_of_cpp_interface(out: TextIO, context: GenerationContext, interface: Interface) -> None:
     """The bindings of the members of an interface implemented in C++ that are [ImplementedIn=Rust]. The functions of
-    the Rust module of the interface's IDL file implement them, and receive the wrapper of the object they run on. The
-    C++ bindings call an entry point for each to define it on the interface prototype object, in the order of the
-    IDL."""
+    the Rust module of the interface's IDL file implement them, and receive the object they run on: the node itself
+    for a node interface, and the wrapper of the object for any other. The C++ bindings call an entry point for each to
+    define it on the interface prototype object, in the order of the IDL."""
+    if node_class_name(interface, context) is not None:
+        with dom_node_handles():
+            write_rust_members_of_cpp_interface_with_handles(out, context, interface)
+        return
+    write_rust_members_of_cpp_interface_with_handles(out, context, interface)
+
+
+def write_rust_members_of_cpp_interface_with_handles(
+    out: TextIO, context: GenerationContext, interface: Interface
+) -> None:
     rust_members_of_interface = rust_implemented_members(interface)
     assert rust_members_of_interface is not None
     members = rust_members(rust_members_of_interface)
     implementation = rust_module_path(interface.path)
+    node_class = node_class_name(interface, context)
+    this_type = "CppInterface" if node_class is None else "DomNode"
     method_documentation = "".join(
-        f"/// - `{signature.replace('&self', 'this: &CppInterface')}`\n"
+        f"/// - `{signature.replace('&self', f'this: &{this_type}')}`\n"
         for signature in implementation_method_signatures(context, rust_members_of_interface, members)
     )
-    out.write(
-        f"""
-/// The bindings of the members of {interface.name} that are implemented in Rust, which call these functions of
-/// {implementation}:
-{method_documentation}pub(crate) mod {rust_module_name(interface)} {{
-{RUST_BINDINGS_IMPORTS}
-    use {implementation} as Implementation;
-
-    /// The wrapper of the object that an attribute or an operation runs on, and the context it runs in.
+    if node_class is None:
+        this_implementation = f"""    /// The wrapper of the object that an attribute or an operation runs on, and the context it runs in.
     fn this_implementation<'vm>(
         vm: &'vm Vm,
         identifier: &str,
@@ -2797,12 +2822,46 @@ def write_rust_members_of_cpp_interface(out: TextIO, context: GenerationContext,
         Ok((unsafe {{ CppInterface::from_wrapper(object) }}, CallContext::new(vm, realm)))
     }}
 """
+    else:
+        this_implementation = f"""    /// The node that an attribute or an operation runs on, and the context it runs in.
+    #[inline(always)]
+    fn this_implementation<'vm>(
+        vm: &'vm Vm,
+        identifier: &str,
+        check_type: SecurityCheckType,
+    ) -> ThrowCompletionOr<(DomNode, CallContext<'vm>)> {{
+        let (node, realm) = this_node(vm, NodeClassId::{node_class}, "{interface.namespaced_name}", identifier, check_type)?;
+        Ok((node, CallContext::new(vm, realm)))
+    }}
+"""
+    out.write(
+        f"""
+/// The bindings of the members of {interface.name} that are implemented in Rust, which call these functions of
+/// {implementation}:
+{method_documentation}pub(crate) mod {rust_module_name(interface)} {{
+{RUST_BINDINGS_IMPORTS}
+    use {implementation} as Implementation;
+
+{this_implementation}"""
     )
     write_rust_attributes(out, context, rust_members_of_interface, members.attributes)
     for attribute in members.attributes:
         name = attribute.attribute.name
         getter = f"raw_native!({attribute.getter_function})"
-        if attribute.is_cached:
+        if "DirectGetter" in attribute.attribute.extended_attributes:
+            # NB: The engine follows the compressed pointer at the offset from the node itself, and returns the main world
+            #     wrapper of the node it names, without calling the getter. libweb_rust::dom::bindings has the offset.
+            if node_class is None or not attribute.attribute.readonly:
+                raise UnsupportedByRustBindings(
+                    f"{interface.path}: {interface.name}.{name} is [DirectGetter], which the Rust bindings only "
+                    "handle on a read only attribute of a node interface"
+                )
+            field = attribute.attribute.extended_attributes.get("DirectGetter") or title_case_to_snake_case(name)
+            offset = (
+                f"libweb_rust::dom::bindings::{title_case_to_snake_case(interface.name).upper()}_{field.upper()}_OFFSET"
+            )
+            definition = f'define_direct_getter_attribute(vm, realm, prototype, "{name}", {getter}, {offset});'
+        elif attribute.is_cached:
             definition = f'define_cached_attribute(vm, realm, prototype, "{name}", {getter});'
         else:
             has_setter = not attribute.attribute.readonly or attribute.put_forwards is not None
