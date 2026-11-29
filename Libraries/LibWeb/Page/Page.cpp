@@ -10,6 +10,7 @@
 #include <AK/SourceLocation.h>
 #include <AK/Utf16StringBuilder.h>
 #include <LibAudio/RecordStream.h>
+#include <LibCamera/CaptureStream.h>
 #include <LibGC/Heap.h>
 #include <LibGC/HeapVector.h>
 #include <LibGfx/Bitmap.h>
@@ -1779,11 +1780,11 @@ void Page::unregister_emulated_position_data_observer(u64 observer_id)
     m_emulated_position_data_observers.remove(observer_id);
 }
 
-void Page::request_permission(HTML::CrossProcessId requesting_document_id, Utf16String const& name, PermissionPromptCallback callback)
+void Page::request_permission(HTML::CrossProcessId requesting_document_id, Utf16String const& name, bool names_device, PermissionPromptCallback callback)
 {
     auto request_id = m_next_permission_request_id++;
     m_pending_permission_requests.set(request_id, callback);
-    client().page_did_request_permission(request_id, requesting_document_id, name);
+    client().page_did_request_permission(request_id, requesting_document_id, name, names_device);
 }
 
 void Page::permission_request_completed(u64 request_id, Web::Permissions::EffectiveState state)
@@ -2065,6 +2066,42 @@ void Page::sync_media_element_video_sink_ticking(ReadonlySpan<GC::Root<DOM::Docu
         auto document_was_laid_out = any_of(laid_out_documents, [&](auto const& document) { return document.ptr() == &media_element.document(); });
         media_element.sync_video_sink_ticking(document_was_laid_out ? HTML::HTMLMediaElement::DocumentWasLaidOut::Yes : HTML::HTMLMediaElement::DocumentWasLaidOut::No);
     });
+}
+
+void Page::when_compositor_reconnects(Function<void()> callback)
+{
+    if (!m_compositor_lost) {
+        callback();
+        return;
+    }
+    m_waiting_for_compositor_reconnection.append(move(callback));
+}
+
+void Page::did_lose_compositor()
+{
+    m_compositor_lost = true;
+}
+
+void Page::did_reconnect_compositor()
+{
+    m_compositor_lost = false;
+}
+
+void Page::did_finish_reconnecting_compositor()
+{
+    // The relaunched process can be lost too, and what hasn't run by then waits again, ahead of anything queued since.
+    auto callbacks = exchange(m_waiting_for_compositor_reconnection, {});
+    for (size_t i = 0; i < callbacks.size(); ++i) {
+        if (m_compositor_lost) {
+            Vector<Function<void()>> still_waiting;
+            for (; i < callbacks.size(); ++i)
+                still_waiting.append(move(callbacks[i]));
+            still_waiting.extend(move(m_waiting_for_compositor_reconnection));
+            m_waiting_for_compositor_reconnection = move(still_waiting);
+            return;
+        }
+        callbacks[i]();
+    }
 }
 
 void Page::restore_all_media_element_video_sinks()
@@ -3026,6 +3063,11 @@ void Page::when_translation_settled(GC::Ref<GC::Function<void()>> callback)
 {
     m_translation_settled_callbacks.append(callback);
     notify_translation_progress();
+}
+
+NonnullRefPtr<Camera::CaptureStream::CreatePromise> PageClient::create_camera_capture_stream(StringView, Camera::StreamRequest, Camera::CaptureStream::FrameCallback)
+{
+    return Camera::CaptureStream::CreatePromise::rejected(Error::from_errno(EIO));
 }
 
 NonnullRefPtr<Audio::RecordStream::CreatePromise> PageClient::create_audio_record_stream(StringView, Audio::RecordStream::RecordCallback)

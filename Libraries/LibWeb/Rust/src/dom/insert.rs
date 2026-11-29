@@ -15,6 +15,7 @@ use super::hooks::InsertionKind;
 use super::hooks::ParserInserter;
 use super::id_map;
 use super::links;
+use super::mutation_observers::queue_a_tree_mutation_record;
 use super::node::NodeCell;
 use super::node_class::NODE_CLASS_HAS_POST_CONNECTION_STEPS;
 use super::node_class::NodeClassId;
@@ -23,6 +24,8 @@ use super::node_ref::NodeRef;
 use super::node_ref::RawNullableNodeRef;
 use super::range::adjust_live_ranges_for_insertion;
 use super::remove::remove_all_children;
+use super::rooted_nodes::RootedNodeListCore;
+use super::rooted_nodes::RootedNodes;
 use super::slots::assign_slots_after_linking;
 use super::steps::insertion_steps_do_nothing;
 use super::tree::for_each_shadow_including_inclusive_descendant;
@@ -34,7 +37,7 @@ crate::stage::main_thread_ffi_entries!(without_host);
 
 /// https://dom.spec.whatwg.org/#concept-node-insert
 ///
-/// `nodes` are the nodes of step 1, which the caller collects into a span it roots in a frame below this one.
+/// `nodes` are the nodes of step 1, which the caller collects with with_nodes_to_insert().
 pub(crate) fn insert(
     main_thread: &mut MainThread<'_>,
     node: NodeRef,
@@ -62,11 +65,15 @@ pub(crate) fn insert(
     if node.node_type() == NodeType::DOCUMENT_FRAGMENT_NODE {
         remove_all_children(main_thread, node, true);
     }
+    // NB: The callback tells the editing history of the mutation and consumes the deferred style change events of the
+    //     documents.
+    hooks::begin_insertion(main_thread, parent, Some(node));
+
     //    2. Queue a tree mutation record for node with « », nodes, null, and null.
     //       NOTE: This step intentionally does not pay attention to suppressObservers.
-    // NB: The callback also tells the editing history of the mutation and consumes the deferred style change events of
-    //     the documents.
-    hooks::begin_insertion::<DomInserter>(main_thread, parent, Some(node), nodes);
+    if node.node_type() == NodeType::DOCUMENT_FRAGMENT_NODE {
+        queue_a_tree_mutation_record(main_thread, node, &[], nodes, None, None);
+    }
 
     // 5. If child is non-null:
     //    1. For each live range whose start node is parent and start offset is greater than child’s index: increase its
@@ -78,6 +85,36 @@ pub(crate) fn insert(
     }
 
     insert_nodes::<DomInserter>(main_thread, parent, node, nodes, child, suppress_observers);
+}
+
+/// Calls `steps` with the nodes of step 1 of inserting `node`: its children, which `list` holds above the nodes it holds
+/// as the call starts, if it is a DocumentFragment node; otherwise « node », which the stack holds.
+/// https://dom.spec.whatwg.org/#concept-node-insert
+#[inline(always)]
+pub(crate) fn with_nodes_to_insert<R>(
+    node: NodeRef,
+    list: &mut RootedNodes<'_>,
+    steps: impl FnOnce(&[NodeRef]) -> R,
+) -> R {
+    // 1. Let nodes be node’s children, if node is a DocumentFragment node; otherwise « node ».
+    if node.node_type() != NodeType::DOCUMENT_FRAGMENT_NODE {
+        // OPTIMIZATION: A single node needs no list.
+        return steps(&[node]);
+    }
+    let start = list.len();
+    push_children(node, list);
+    let result = steps(&list.as_slice()[start..]);
+    list.truncate(start);
+    result
+}
+
+/// Appends the children of `node` to `list`, in tree order.
+pub(crate) fn push_children(node: NodeRef, list: &mut RootedNodes<'_>) {
+    let mut child = node.first_child();
+    while let Some(current) = child {
+        list.push(current);
+        child = current.next_sibling();
+    }
 }
 
 /// Inserts `node`, which the HTML or XML parser has just created, into `parent` before `child`, where the style engine
@@ -92,7 +129,6 @@ fn parser_insert(main_thread: &mut MainThread<'_>, node: NodeRef, parent: NodeRe
     // 2. Let count be nodes’s size.
     // 3. If count is 0, then return.
     // 4. If node is a DocumentFragment node: ...
-    hooks::begin_insertion::<ParserInserter>(main_thread, parent, Some(node), &nodes);
 
     // 5. If child is non-null: ...
     if let Some(child) = child {
@@ -113,7 +149,7 @@ pub(crate) fn insert_as_children_of_unobservable_fragment(
     if nodes.is_empty() {
         return;
     }
-    hooks::begin_insertion::<DomInserter>(main_thread, parent, None, nodes);
+    hooks::begin_insertion(main_thread, parent, None);
     // NB: The children changed steps are told that parent itself was inserted, for want of the fragment.
     insert_nodes::<DomInserter>(main_thread, parent, parent, nodes, None, true);
 }
@@ -160,26 +196,22 @@ fn insert_nodes<I: Inserter>(
             assign_slots_after_linking(main_thread, parent, node);
         }
 
-        // NB: The callback puts node in the C++ state that follows parent's children, records the arrival of the
-        //     subtree for the style engine, and then calls rust_dom_run_insertion_steps() for the walk below, inside a
-        //     C++ scope that serves the insertion steps of the subtree.
+        // NB: The callback records the arrival of the subtree for the style engine, and then calls
+        //     rust_dom_run_insertion_steps() for the walk below, inside a C++ scope that serves the insertion steps of
+        //     the subtree.
         hooks::inserted_into_children::<I>(main_thread, parent, node, &mut any_node_has_post_connection_steps);
     }
 
     // 8. If suppressObservers is false, then queue a tree mutation record for parent with nodes, « », previousSibling,
     //    and child.
+    if !suppress_observers {
+        queue_a_tree_mutation_record(main_thread, parent, nodes, &[], previous_sibling, child);
+    }
+
     // 9. Run the children changed steps for parent.
     // NB: The callback also marks the layout tree for the inserted nodes before the post-connection steps, which can run
     //     script that reads layout geometry.
-    hooks::end_insertion::<I>(
-        main_thread,
-        parent,
-        node,
-        nodes,
-        previous_sibling,
-        child,
-        suppress_observers,
-    );
+    hooks::end_insertion::<I>(main_thread, parent, node, nodes);
 
     // 10. Let staticNodeList be a list of nodes, initially « ».
     // 11. For each node of nodes, in tree order:
@@ -195,11 +227,37 @@ fn insert_nodes<I: Inserter>(
     let run_post_connection_steps = (any_node_has_post_connection_steps || tree_changed_since_insertion_steps)
         && nodes.iter().any(|node| node.is_connected());
 
-    // NB: The callback also schedules the list item renumbering the insertion causes, which only an inserted li element
-    //     can. The parser's insertions leave the list numbering alone, see InsertionKind::Parser.
-    let may_renumber_list = I::KIND == InsertionKind::Dom && nodes.iter().any(|&node| is_html_li_element(node));
-    if run_post_connection_steps || may_renumber_list {
-        hooks::finish_insertion::<I>(main_thread, nodes, run_post_connection_steps);
+    if run_post_connection_steps {
+        // 10. Let staticNodeList be a list of nodes, initially « ».
+        // NOTE: We collect all nodes before calling the post-connection steps on any one of them, instead of calling
+        //       the post-connection steps while we’re traversing the node tree. This is because the post-connection
+        //       steps can modify the tree’s structure, making live traversal unsafe, possibly leading to the
+        //       post-connection steps being called multiple times on the same node.
+        let mut static_node_list = Vec::new();
+
+        // 11. For each node of nodes, in tree order:
+        for &node in nodes {
+            // 1. For each shadow-including inclusive descendant inclusiveDescendant of node, in shadow-including tree
+            //    order: append inclusiveDescendant to staticNodeList.
+            // OPTIMIZATION: The post-connection steps of a node whose class has none do nothing, so only nodes with
+            //               some are collected.
+            for_each_shadow_including_inclusive_descendant(node, &mut |inclusive_descendant| {
+                if inclusive_descendant.class_id().steps() & NODE_CLASS_HAS_POST_CONNECTION_STEPS != 0 {
+                    static_node_list.push(inclusive_descendant);
+                }
+            });
+        }
+
+        // 12. For each node of staticNodeList: if node is connected, then run the post-connection steps with node.
+        if !static_node_list.is_empty() {
+            hooks::run_post_connection_steps(main_thread, &static_node_list);
+        }
+    }
+
+    // NB: Only an inserted li element can make the insertion renumber a list. The parser's insertions leave the list
+    //     numbering alone, see InsertionKind::Parser.
+    if I::KIND == InsertionKind::Dom && nodes.iter().any(|&node| is_html_li_element(node)) {
+        hooks::schedule_list_item_renumbering(main_thread, nodes);
     }
 
     bump_dom_tree_version(main_thread, parent);
@@ -277,17 +335,17 @@ fn run_insertion_steps_for_subtree<I: Inserter>(
     });
 }
 
-/// Inserts `node`, whose nodes are `nodes`, into `parent` before `child`, for DOM::Node.
+/// Inserts `node` into `parent` before `child`, for DOM::Node. `list` holds the nodes of step 1.
 ///
 /// # Safety
 ///
-/// The nodes must be live and rooted for the call, `nodes` must be `node`'s children if it is a DocumentFragment and
-/// « node » otherwise, `child` must be a child of `parent`, and the call must be made on the main thread.
+/// The nodes must be live and rooted for the call, `list` the core of an empty DOM::RootedNodeList that lives for the
+/// call, `child` a child of `parent`, and the call must be made on the main thread.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_dom_insert(
     parent: &NodeCell,
     node: &NodeCell,
-    nodes: ak::Span<'_, NodeRef>,
+    list: &RootedNodeListCore,
     child: RawNullableNodeRef,
     suppress_observers: bool,
 ) {
@@ -296,14 +354,11 @@ pub unsafe extern "C" fn rust_dom_insert(
     // SAFETY: The nodes are live.
     let reference = |cell| unsafe { NodeRef::from_cell(cell, &main_thread) };
     let (parent, node) = (reference(parent), reference(node));
-    insert(
-        &mut main_thread,
-        node,
-        nodes.as_slice(),
-        parent,
-        child.into(),
-        suppress_observers,
-    );
+    // SAFETY: The list lives for the call, and only this code uses it.
+    let mut list = unsafe { RootedNodes::from_core(list) };
+    with_nodes_to_insert(node, &mut list, |nodes| {
+        insert(&mut main_thread, node, nodes, parent, child.into(), suppress_observers);
+    });
 }
 
 /// Inserts `node`, which the HTML or XML parser has just created, into `parent` before `child`, for DOM::Node, where

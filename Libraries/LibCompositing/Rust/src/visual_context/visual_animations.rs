@@ -11,7 +11,7 @@ use super::{
     SpatialNodeIndex, VisualContextTree, WorldTransforms,
 };
 use crate::filter_bytes::filter_functions_graph;
-use crate::host::{FfiVisualAnimationSummary, FfiVisualAnimationTargetKind};
+use crate::host::FfiVisualAnimationTargetKind;
 use crate::visual_animation::{VisualAnimation, VisualAnimationSample, VisualAnimationValue};
 use libgfx_rust::FloatPoint;
 use libgfx_rust::filter::Filter;
@@ -244,24 +244,14 @@ impl VisualContextTree {
             .all(|animation| self.visual_animation_targets_are_valid(animation.target_kind, &animation.node_indices))
     }
 
-    pub fn visual_animation_summary(&self) -> FfiVisualAnimationSummary {
+    pub fn visual_animations_share_timing_anchor(&self) -> bool {
         let Some(first) = self.visual_animations.first() else {
-            return FfiVisualAnimationSummary {
-                count: 0,
-                local_time_at_anchor_ms_of_first: 0.0,
-                share_timing_anchor: true,
-                targets_are_valid: true,
-            };
+            return true;
         };
-        FfiVisualAnimationSummary {
-            count: self.visual_animations.len(),
-            local_time_at_anchor_ms_of_first: first.local_time_at_anchor_ms,
-            share_timing_anchor: self.visual_animations.iter().all(|animation| {
-                animation.monotonic_time_at_anchor_ns == first.monotonic_time_at_anchor_ns
-                    && animation.local_time_at_anchor_ms == first.local_time_at_anchor_ms
-            }),
-            targets_are_valid: self.visual_animations_target_valid_nodes(),
-        }
+        self.visual_animations.iter().all(|animation| {
+            animation.monotonic_time_at_anchor_ns == first.monotonic_time_at_anchor_ns
+                && animation.local_time_at_anchor_ms == first.local_time_at_anchor_ms
+        })
     }
 
     /// One flag per spatial node: whether a transform animation moves the node or an ancestor.
@@ -283,33 +273,9 @@ mod tests {
     use crate::easing::Easing;
     use crate::host::FfiVisualAnimationTransformOperationKind;
     use crate::visual_animation::{VisualAnimationKeyframe, VisualAnimationTransformOperation};
-    use crate::visual_context::{
-        ClipNodeIndex, EffectsData, TransformData, TransformDataRole, VISUAL_VIEWPORT_NODE_INDEX,
-    };
-    use libgfx_rust::{CompositingAndBlendingOperator, FloatMatrix4x4, FloatPoint, translation_matrix};
-
-    fn transform_data(matrix: FloatMatrix4x4) -> TransformData {
-        TransformData {
-            matrix,
-            origin: FloatPoint { x: 0.0, y: 0.0 },
-            sorting_context_root_index: None,
-            flattens_inherited_transform: false,
-            role: TransformDataRole::CssTransform,
-            synthetic_plane: false,
-            establishes_sorting_context: false,
-            bounds: libgfx_rust::FloatRect::default(),
-        }
-    }
-
-    fn opacity_effect() -> EffectNodeData {
-        EffectNodeData::Effects(EffectsData {
-            isolation: false,
-            opacity: 1.0,
-            blend_mode: CompositingAndBlendingOperator::Normal,
-            filter: None,
-            backdrop_filter: None,
-        })
-    }
+    use crate::visual_context::test_nodes::{effects, transform};
+    use crate::visual_context::{ClipNodeIndex, TransformData, VISUAL_VIEWPORT_NODE_INDEX};
+    use libgfx_rust::{FloatMatrix4x4, FloatPoint, translation_matrix};
 
     fn keyframe(offset: f64, value: VisualAnimationValue) -> VisualAnimationKeyframe {
         VisualAnimationKeyframe {
@@ -332,12 +298,12 @@ mod tests {
 
     #[test]
     fn sampling_derives_a_tree_and_leaves_the_source_untouched() {
-        let mut tree = VisualContextTree::create(transform_data(FloatMatrix4x4::identity()));
+        let mut tree = VisualContextTree::create_identity();
         let spatial = tree.append_spatial(
-            SpatialData::Transform(transform_data(FloatMatrix4x4::identity())),
+            SpatialData::Transform(transform(FloatMatrix4x4::identity())),
             VISUAL_VIEWPORT_NODE_INDEX,
         );
-        let effect = tree.append_effect(opacity_effect(), EffectNodeIndex::NONE, spatial, ClipNodeIndex::NONE);
+        let effect = tree.append_effect(effects(1.0), EffectNodeIndex::NONE, spatial, ClipNodeIndex::NONE);
         tree.set_visual_animations(vec![
             VisualAnimation {
                 target_kind: FfiVisualAnimationTargetKind::Transform,
@@ -387,9 +353,9 @@ mod tests {
 
     #[test]
     fn a_dormant_animation_leaves_its_node_as_published() {
-        let mut tree = VisualContextTree::create(transform_data(FloatMatrix4x4::identity()));
+        let mut tree = VisualContextTree::create_identity();
         let spatial = tree.append_spatial(
-            SpatialData::Transform(transform_data(translation_matrix(5.0, 0.0, 0.0))),
+            SpatialData::Transform(transform(translation_matrix(5.0, 0.0, 0.0))),
             VISUAL_VIEWPORT_NODE_INDEX,
         );
         tree.set_visual_animations(vec![VisualAnimation {
@@ -415,12 +381,12 @@ mod tests {
 
     #[test]
     fn a_running_transform_animation_covers_a_point_in_the_bounds_it_moves() {
-        let mut tree = VisualContextTree::create(transform_data(FloatMatrix4x4::identity()));
+        let mut tree = VisualContextTree::create_identity();
         // A box from x 150 to 1150 slides 150 pixels a second to the left: it covers x 50 from 2/3 s to 7 1/3 s in.
         let spatial = tree.append_spatial(
             SpatialData::Transform(TransformData {
                 bounds: libgfx_rust::FloatRect::new(150.0, 0.0, 1000.0, 100.0),
-                ..transform_data(FloatMatrix4x4::identity())
+                ..transform(FloatMatrix4x4::identity())
             }),
             VISUAL_VIEWPORT_NODE_INDEX,
         );
@@ -450,14 +416,13 @@ mod tests {
     }
 
     #[test]
-    fn the_summary_reports_the_shared_anchor_and_the_targets() {
-        let mut tree = VisualContextTree::create(transform_data(FloatMatrix4x4::identity()));
-        assert_eq!(tree.visual_animation_summary().count, 0);
-        assert!(tree.visual_animation_summary().share_timing_anchor);
-        assert!(tree.visual_animation_summary().targets_are_valid);
+    fn animations_report_whether_they_share_an_anchor_and_target_valid_nodes() {
+        let mut tree = VisualContextTree::create_identity();
+        assert!(tree.visual_animations_share_timing_anchor());
+        assert!(tree.visual_animations_target_valid_nodes());
 
         let spatial = tree.append_spatial(
-            SpatialData::Transform(transform_data(FloatMatrix4x4::identity())),
+            SpatialData::Transform(transform(FloatMatrix4x4::identity())),
             VISUAL_VIEWPORT_NODE_INDEX,
         );
         let animation = VisualAnimation {
@@ -479,11 +444,8 @@ mod tests {
                 ..animation.clone()
             },
         ]);
-        let summary = tree.visual_animation_summary();
-        assert_eq!(summary.count, 2);
-        assert_eq!(summary.local_time_at_anchor_ms_of_first, 20.0);
-        assert!(!summary.share_timing_anchor);
-        assert!(summary.targets_are_valid);
+        assert!(!tree.visual_animations_share_timing_anchor());
+        assert!(tree.visual_animations_target_valid_nodes());
 
         tree.set_visual_animations(vec![VisualAnimation {
             node_indices: vec![spatial.0],
@@ -494,7 +456,7 @@ mod tests {
             ],
             ..animation
         }]);
-        assert!(!tree.visual_animation_summary().targets_are_valid);
+        assert!(!tree.visual_animations_target_valid_nodes());
 
         tree.clear_visual_animations();
         assert!(!tree.has_visual_animations());

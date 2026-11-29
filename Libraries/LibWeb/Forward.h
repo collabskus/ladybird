@@ -170,6 +170,8 @@ enum class XMLHttpRequestResponseType : u8;
 
 namespace Web::MediaCapture {
 
+class CanvasCaptureMediaStreamTrack;
+class CanvasCaptureSource;
 class MediaStream;
 class MediaStreamTrack;
 
@@ -494,7 +496,6 @@ class ProcessingInstruction;
 class PseudoElement;
 class QuerySelectorResultCache;
 class Range;
-class RegisteredObserver;
 class SelectorQuery;
 class ShadowRoot;
 class SlottableMixin;

@@ -125,8 +125,6 @@ struct DisplayListDumpOptions;
 
 namespace Web::DOM {
 
-struct MutationObserverOptions;
-
 enum class TemporaryDocumentForFragmentParsing : u8 {
     No,
     Yes,
@@ -388,10 +386,6 @@ public:
     // The stamp of the last change to an attribute of the given type of an element whose node document this is, which
     // libweb_rust takes (see Rust/src/dom/collection.rs), for the collections whose filters read it.
     u64 collection_attribute_version(u8 attribute_type) const { return m_document_core.collection_attribute_versions[attribute_type - 1]; }
-
-    // The record types any observer registered in this document has ever asked for. A type stays set.
-    void add_mutation_observer_types(MutationObserverOptions const&);
-    bool has_mutation_observers_of_type(Utf16FlyString const& type) const;
 
     // Whether something but the document's mutation observers hears of every mutation in it: an assistive technology,
     // the document's translator or DevTools. libweb_rust reads it as well.
@@ -1152,6 +1146,13 @@ public:
     void mark_style_attribute_dirty(Element&);
     void synchronize_dirty_style_attributes();
     void flush_deferred_style_change_event();
+    // Whether the style engine may have a deferred style change event to consume, which libweb_rust reads before it
+    // asks for the flush as it mutates the tree.
+    void set_may_have_deferred_style_change_event(bool value)
+    {
+        auto flag = RustFFI::DOCUMENT_STYLE_MAY_HAVE_DEFERRED_STYLE_CHANGE_EVENT;
+        m_document_core.style_flags = static_cast<u8>(value ? (m_document_core.style_flags | flag) : (m_document_core.style_flags & ~flag));
+    }
     // Once the registrations changed, name again to the style engine what every environment an
     // element holds hands down, before the transaction that derives records under them.
     void republish_custom_property_environments_for_style_update(Layout::BegunRead const&);

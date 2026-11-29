@@ -17,7 +17,7 @@ use crate::display_list::placement::{
     ANTIALIASING_MARGIN_IN_DEVICE_PIXELS, RasterSpaceGeometry, enclosing_int_rect_within_extent_limit, is_finite_rect,
 };
 use crate::display_list::reach::Reach;
-use crate::filter_bytes::{self, filter_functions_graph};
+use crate::filter_bytes::filter_functions_graph;
 use crate::host::FfiVisualAnimationTargetKind;
 use crate::visual_animation::VisualAnimationValue;
 use crate::visual_context::{EffectNode, EffectNodeData, VisualContextTree, WorldTransforms};
@@ -36,7 +36,7 @@ pub(crate) fn filter_read_reach_in_device_pixels(filter: &[u8], effect_to_device
         return None;
     }
     let probe = FloatRect::new(0.0, 0.0, 1.0, 1.0);
-    let changed_output_bounds_of_probe = filter_bytes::changed_output_bounds(filter, probe)?;
+    let changed_output_bounds_of_probe = Filter::serialized_changed_output_bounds(filter, probe)?;
     let reach_in_effect_space = [
         probe.x - changed_output_bounds_of_probe.x,
         changed_output_bounds_of_probe.right() - probe.right(),
@@ -119,10 +119,10 @@ pub fn effect_output_extent(node: &EffectNode, content: Extent) -> Extent {
     let Some(filter) = effects.filter.as_deref() else {
         return content;
     };
-    if !filter_bytes::may_affect_output_bounds(filter) {
+    if !Filter::serialized_may_affect_output_bounds(filter) {
         return content;
     }
-    filter_bytes::output_bounds(filter, rect).map_or(Extent::Anywhere, Extent::Within)
+    Filter::serialized_output_bounds(filter, rect).map_or(Extent::Anywhere, Extent::Within)
 }
 
 fn output_extent_of_content_change(node: &EffectNode, content_change_in_effect_space: Extent) -> Extent {
@@ -135,7 +135,7 @@ fn output_extent_of_content_change(node: &EffectNode, content_change_in_effect_s
     let Some(filter) = effects.filter.as_deref() else {
         return content_change_in_effect_space;
     };
-    filter_bytes::changed_output_bounds(filter, rect).map_or(Extent::Anywhere, Extent::Within)
+    Filter::serialized_changed_output_bounds(filter, rect).map_or(Extent::Anywhere, Extent::Within)
 }
 
 /// The effect's filter, where it can spread its content outside its bounds.
@@ -147,13 +147,13 @@ pub fn spreading_filter_of(node: &EffectNode) -> Option<&[u8]> {
         .filter
         .as_deref()
         .map(|filter| &filter[..])
-        .filter(|filter| filter_bytes::may_affect_output_bounds(filter))
+        .filter(|filter| Filter::serialized_may_affect_output_bounds(filter))
 }
 
 /// Whether the filter can show its content away from where the content is drawn, as an offset does.
 pub fn filter_moves_what_it_filters(node: &EffectNode) -> bool {
     matches!(&node.data, EffectNodeData::Effects(effects)
-        if effects.filter.as_deref().is_some_and(|filter| filter_bytes::may_move_what_it_filters(filter)))
+        if effects.filter.as_deref().is_some_and(|filter| Filter::serialized_may_move_its_source(filter)))
 }
 
 /// Whether the effect's filter can spread its content outside its bounds at some sample of the animations of the tree:
@@ -218,7 +218,7 @@ impl KeyframeFiltersOfEffects {
                 keyframe_filters
                     .filters
                     .iter()
-                    .any(|filter| filter_bytes::may_move_what_it_filters(filter))
+                    .any(|filter| Filter::serialized_may_move_its_source(filter))
             })
     }
 
@@ -235,7 +235,7 @@ impl KeyframeFiltersOfEffects {
             .into_iter()
             .flat_map(|keyframe_filters| keyframe_filters.filters.iter())
             .map(|filter| &filter[..])
-            .filter(|filter| filter_bytes::may_affect_output_bounds(filter));
+            .filter(|filter| Filter::serialized_may_affect_output_bounds(filter));
         if keyframe_filters.is_some_and(|keyframe_filters| keyframe_filters.samples_can_pass_keyframes)
             && spreading_keyframe_filters.clone().next().is_some()
         {
@@ -468,31 +468,15 @@ pub fn compute_effect_geometry<'a>(
 mod tests {
     use super::*;
     use crate::display_list::commands::{ClipNodeIndex, ContextRef, EffectNodeIndex, VISUAL_VIEWPORT_NODE_INDEX};
+    use crate::visual_context::test_nodes::transform;
     use crate::visual_context::world_transforms::bounds_of_projected_rect_if_corners_in_front_of_eye;
-    use crate::visual_context::{EffectsData, SpatialData, TransformData, TransformDataRole};
+    use crate::visual_context::{EffectsData, SpatialData};
     use libgfx_rust::filter::Filter;
     use libgfx_rust::{
-        Color, ColorFilterType, CompositingAndBlendingOperator, FloatMatrix4x4, FloatPoint, IntRect,
-        perspective_matrix, rotation_matrix, scale_matrix, translation_matrix,
+        Color, ColorFilterType, CompositingAndBlendingOperator, FloatMatrix4x4, IntRect, perspective_matrix,
+        rotation_matrix, scale_matrix, translation_matrix,
     };
     use std::sync::Arc;
-
-    fn transform(matrix: FloatMatrix4x4) -> TransformData {
-        TransformData {
-            matrix,
-            origin: FloatPoint::default(),
-            sorting_context_root_index: None,
-            flattens_inherited_transform: false,
-            role: TransformDataRole::CssTransform,
-            synthetic_plane: false,
-            establishes_sorting_context: false,
-            bounds: FloatRect::default(),
-        }
-    }
-
-    fn identity_tree() -> VisualContextTree {
-        VisualContextTree::create(transform(FloatMatrix4x4::identity()))
-    }
 
     fn effect(
         tree: &mut VisualContextTree,
@@ -516,15 +500,13 @@ mod tests {
 
     fn run(spatial: SpatialNodeIndex, effect: EffectNodeIndex, ink_bounds: IntRect) -> DisplayListCommandRun {
         DisplayListCommandRun {
-            offset: 0,
-            size: 0,
             context: ContextRef {
                 spatial,
                 clip: ClipNodeIndex::NONE,
                 effect,
             },
             ink_bounds,
-            has_compositor_metadata: false,
+            ..DisplayListCommandRun::default()
         }
     }
 
@@ -541,7 +523,7 @@ mod tests {
 
     #[test]
     fn an_effect_holds_its_runs_and_a_blur_spreads_them_into_its_output() {
-        let mut tree = identity_tree();
+        let mut tree = VisualContextTree::create_identity();
         let blur = effect(
             &mut tree,
             Some(Filter::blur(2.0, 2.0, None)),
@@ -563,7 +545,7 @@ mod tests {
 
     #[test]
     fn runs_in_transformed_spaces_are_mapped_into_the_effect_space() {
-        let mut tree = identity_tree();
+        let mut tree = VisualContextTree::create_identity();
         let scaled = tree.append_spatial(
             SpatialData::Transform(transform(
                 translation_matrix(5.0, 0.0, 0.0).multiplied(scale_matrix(2.0, 2.0, 1.0)),
@@ -580,7 +562,7 @@ mod tests {
 
     #[test]
     fn a_child_effect_contributes_its_output_to_its_parent() {
-        let mut tree = identity_tree();
+        let mut tree = VisualContextTree::create_identity();
         let outer = effect(
             &mut tree,
             Some(Filter::color(ColorFilterType::Invert, 1.0, None)),
@@ -616,7 +598,7 @@ mod tests {
 
     #[test]
     fn content_is_spread_by_every_filter_above_it_and_skips_effects_without_one() {
-        let mut tree = identity_tree();
+        let mut tree = VisualContextTree::create_identity();
         let scaled = tree.append_spatial(
             SpatialData::Transform(transform(scale_matrix(2.0, 2.0, 1.0))),
             VISUAL_VIEWPORT_NODE_INDEX,
@@ -661,7 +643,7 @@ mod tests {
 
     #[test]
     fn filters_that_paint_everywhere_reach_anywhere() {
-        let mut tree = identity_tree();
+        let mut tree = VisualContextTree::create_identity();
         let outer = effect(&mut tree, None, EffectNodeIndex::NONE, VISUAL_VIEWPORT_NODE_INDEX);
         let flood = effect(
             &mut tree,
@@ -693,7 +675,7 @@ mod tests {
 
     #[test]
     fn content_drawn_in_a_three_dimensional_space_is_bounded_where_it_projects() {
-        let mut tree = identity_tree();
+        let mut tree = VisualContextTree::create_identity();
         let tilted = tree.append_spatial(
             SpatialData::Transform(transform(rotation_matrix([0.0, 1.0, 0.0], 0.5))),
             VISUAL_VIEWPORT_NODE_INDEX,
@@ -708,7 +690,7 @@ mod tests {
 
     #[test]
     fn content_drawn_on_a_plane_in_perspective_is_bounded_on_the_plane_and_where_the_plane_projects() {
-        let mut tree = identity_tree();
+        let mut tree = VisualContextTree::create_identity();
         let plane_to_root = perspective_matrix(100.0).multiplied(rotation_matrix([1.0, 0.0, 0.0], 1.0));
         let plane = tree.append_spatial(
             SpatialData::Transform(transform(plane_to_root)),
@@ -735,7 +717,7 @@ mod tests {
 
     #[test]
     fn content_partly_behind_the_eye_reaches_anywhere() {
-        let mut tree = identity_tree();
+        let mut tree = VisualContextTree::create_identity();
         let plane = tree.append_spatial(
             SpatialData::Transform(transform(
                 perspective_matrix(100.0).multiplied(rotation_matrix([1.0, 0.0, 0.0], 1.4)),

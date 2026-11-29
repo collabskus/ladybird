@@ -31,13 +31,14 @@ use super::hooks::ATTRIBUTE_CHANGE_ENQUEUE_CUSTOM_ELEMENT_REACTION;
 use super::hooks::ATTRIBUTE_CHANGE_NEW_VALUE_IS_NULL;
 use super::hooks::ATTRIBUTE_CHANGE_NOTIFY_EDITING_HISTORY;
 use super::hooks::ATTRIBUTE_CHANGE_OLD_VALUE_IS_NULL;
-use super::hooks::ATTRIBUTE_CHANGE_QUEUE_MUTATION_RECORD;
 use super::hooks::ATTRIBUTE_CHANGE_RUN_ATTRIBUTE_CHANGE_STEPS;
 use super::hooks::ATTRIBUTE_CHANGE_STEPS;
 use super::hooks::ATTRIBUTE_CHANGE_TELL_STYLE_ENGINE;
 use super::hooks::ATTRIBUTE_CHANGE_VALUE_IS_UNCHANGED;
 use super::id_map;
-use super::mutation_observers::attribute_mutation_record_is_heard;
+use super::mutation_observers::MutationRecordFacts;
+use super::mutation_observers::MutationRecordType;
+use super::mutation_observers::queue_a_mutation_record;
 use super::node::NodeCell;
 use super::node_class::NODE_CLASS_HAS_ATTRIBUTE_CHANGE_STEPS;
 use super::node_class::NodeClassId;
@@ -131,7 +132,7 @@ impl LookupName {
 /// Whether the element is in the HTML namespace and its node document is an HTML document, where a qualified name to
 /// look an attribute up by is first put in ASCII lowercase.
 #[inline(always)]
-fn lowercases_qualified_names(element: NodeRef) -> bool {
+pub(super) fn lowercases_qualified_names(element: NodeRef) -> bool {
     if element.document_core().flags() & DOCUMENT_IS_HTML_DOCUMENT == 0 {
         return false;
     }
@@ -169,7 +170,7 @@ fn find_by_qualified_name(main_thread: &mut MainThread<'_>, element: NodeRef, na
 
 /// https://dom.spec.whatwg.org/#concept-element-attributes-get-by-name
 #[inline(always)]
-fn get_an_attribute_by_name(
+pub(super) fn get_an_attribute_by_name(
     main_thread: &mut MainThread<'_>,
     element: NodeRef,
     qualified_name: BorrowedString,
@@ -185,7 +186,7 @@ fn get_an_attribute_by_name(
 /// https://dom.spec.whatwg.org/#concept-element-attributes-get-by-namespace
 /// The namespace and the local name are interned strings.
 #[inline(always)]
-fn get_an_attribute_by_namespace_and_local_name(
+pub(super) fn get_an_attribute_by_namespace_and_local_name(
     main_thread: &mut MainThread<'_>,
     element: NodeRef,
     namespace: Option<BorrowedString>,
@@ -214,7 +215,12 @@ fn get_an_attribute_by_namespace_and_local_name(
 }
 
 /// https://dom.spec.whatwg.org/#concept-element-attributes-change
-fn change_an_attribute(main_thread: &mut MainThread<'_>, element: NodeRef, index: usize, value: ak::Utf16String) {
+pub(super) fn change_an_attribute(
+    main_thread: &mut MainThread<'_>,
+    element: NodeRef,
+    index: usize,
+    value: ak::Utf16String,
+) {
     let core = element.element_core().expect("only an element has attributes");
     let new_value = value.clone();
 
@@ -337,7 +343,7 @@ pub(super) fn append_to_attribute_list(element: NodeRef, name: NonNull<Qualified
 }
 
 /// https://dom.spec.whatwg.org/#concept-element-attributes-remove
-fn remove_an_attribute(main_thread: &mut MainThread<'_>, element: NodeRef, index: usize) {
+pub(super) fn remove_an_attribute(main_thread: &mut MainThread<'_>, element: NodeRef, index: usize) {
     // 1. Let element be attribute's element.
     let core = element.element_core().expect("only an element has attributes");
 
@@ -399,12 +405,19 @@ pub(super) fn handle_attribute_changes(
         steps |= ATTRIBUTE_CHANGE_NOTIFY_EDITING_HISTORY;
     }
 
+    // SAFETY: The caller holds a reference to the name's parts.
+    let parts = unsafe { name.as_ref() };
+
     // 1. Queue a mutation record of "attributes" for element with attribute's local name, attribute's namespace,
     //    oldValue, « », « », null, and null.
-    // OPTIMIZATION: A record no one hears is not queued, see mutation_observers.rs.
-    if attribute_mutation_record_is_heard(element) {
-        steps |= ATTRIBUTE_CHANGE_QUEUE_MUTATION_RECORD;
-    }
+    let facts = MutationRecordFacts {
+        name: parts.local_name().raw_identity(),
+        namespace_uri: parts.namespace().map_or(0, |namespace| namespace.raw_identity()),
+        old_value: old_value.unwrap_or(0),
+        record_type: MutationRecordType::Attributes,
+        old_value_is_null: old_value.is_none(),
+    };
+    queue_a_mutation_record(main_thread, element, &facts, &[], &[], None, None);
 
     // 2. If element is custom, then enqueue a custom element callback reaction with element, callback name
     //    "attributeChangedCallback", and « attribute's local name, oldValue, newValue, attribute's namespace ».
@@ -414,8 +427,19 @@ pub(super) fn handle_attribute_changes(
 
     // 3. Run the attribute change steps with element, attribute's local name, oldValue, newValue, and attribute's
     //    namespace.
-    // SAFETY: The caller holds a reference to the name's parts.
-    let parts = unsafe { name.as_ref() };
+    // NB: The attribute change steps of every element keep the element's ID, see set_id(), which C++ reads. A
+    //     connected element whose ID changes also moves between the entries of its tree's map of elements by ID, see
+    //     id_map.rs. Both happen before C++ hears of the change, whose steps for the id only tell the systems keyed by
+    //     the ID.
+    if value_changed
+        && parts.namespace().is_none()
+        && matches!(parts.local_name().units(), Utf16StringUnits::Ascii(b"id"))
+    {
+        set_id(element, new_value);
+        if element.is_connected() {
+            id_map::element_id_changing(main_thread, element, old_value, new_value);
+        }
+    }
     // NB: The style engine hears of a change to an attribute of an element that is connected or that it styles, which
     //     the attribute change steps tell it of where they run.
     let style_engine_hears = element.is_connected() || element.core().style_node_id().is_some();
@@ -435,17 +459,6 @@ pub(super) fn handle_attribute_changes(
         steps |= ATTRIBUTE_CHANGE_RUN_ATTRIBUTE_CHANGE_STEPS;
     } else if value_changed && style_engine_hears {
         steps |= ATTRIBUTE_CHANGE_TELL_STYLE_ENGINE;
-    }
-    // NB: A connected element whose ID changes moves between the entries of its tree's map of elements by ID, see
-    //     id_map.rs, before C++ hears of the change, which it does in the attribute change steps it runs for the id of
-    //     a connected element.
-    if steps & ATTRIBUTE_CHANGE_RUN_ATTRIBUTE_CHANGE_STEPS != 0
-        && value_changed
-        && element.is_connected()
-        && parts.namespace().is_none()
-        && matches!(parts.local_name().units(), Utf16StringUnits::Ascii(b"id"))
-    {
-        id_map::element_id_changing(main_thread, element, old_value, new_value);
     }
     if steps & ATTRIBUTE_CHANGE_STEPS != 0 {
         if !value_changed {
@@ -487,8 +500,8 @@ pub(super) fn handle_attribute_changes(
 
 /// Runs the attribute change steps of every element for a change to its attribute without a namespace whose local name
 /// is `local_name` to the value `new_value`, which changes the value where `value_changed` says so, where they change
-/// only the element's core, and answers whether they do. They do for the element's id, and for its classes where no
-/// DOMTokenList reflects them.
+/// only the element's core, and answers whether they do. They do for the element's id, which handle_attribute_changes()
+/// has already kept, and for its classes where no DOMTokenList reflects them.
 #[inline(always)]
 fn run_core_attribute_change_steps(
     element: NodeRef,
@@ -501,12 +514,7 @@ fn run_core_attribute_change_steps(
     };
     let core = element.element_core().expect("only an element has attributes");
     match ascii {
-        b"id" => {
-            if value_changed {
-                set_id(element, new_value);
-            }
-            true
-        }
+        b"id" => true,
         b"class" if core.reflection_flags() & ELEMENT_REFLECTION_HAS_CLASS_LIST == 0 => {
             if value_changed {
                 set_classes(element, new_value);
@@ -527,8 +535,7 @@ pub(super) fn fly_string_of(string: BorrowedString) -> ak::Utf16FlyString {
     ak::Utf16FlyString::from_utf16_string(&string.to_utf16_string())
 }
 
-/// Keeps the element's ID for the value `value` of its id attribute, as the attribute change steps of every element do
-/// for an element the style engine does not see.
+/// Keeps the element's ID for the value `value` of its id attribute, as the attribute change steps of every element do.
 /// https://dom.spec.whatwg.org/#concept-id
 fn set_id(element: NodeRef, value: Option<usize>) {
     // SAFETY: The caller borrows the value for the call.
@@ -613,7 +620,7 @@ unsafe fn name_filter_bit(name: usize) -> u64 {
 
 /// Adds `bits` to the subtree name filter of the element and of its inclusive ancestor elements, as DOM::Element's
 /// add_to_subtree_name_filter() does.
-fn add_to_subtree_name_filter(element: NodeRef, bits: u64) {
+pub(super) fn add_to_subtree_name_filter(element: NodeRef, bits: u64) {
     // NB: An element's filter holds those of its children, so the walk up ends at the first that has the bits.
     let mut current = Some(element);
     while let Some(node) = current {
@@ -866,25 +873,6 @@ pub unsafe extern "C" fn rust_dom_set_an_attribute_value(
     };
 
     // 3. Change attribute to value.
-    change_an_attribute(&mut main_thread, element, index, value);
-}
-
-/// "Change an attribute", for the attribute at `index` in the element's attribute list, to the value whose reference
-/// passes to the call.
-/// https://dom.spec.whatwg.org/#concept-element-attributes-change
-///
-/// # Safety
-///
-/// The element must be live and have an attribute at `index`, `value` must be a reference to a string, and the call
-/// must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_dom_change_an_attribute(element: &NodeCell, index: usize, value: usize) {
-    // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
-    // SAFETY: The element is live.
-    let element = unsafe { NodeRef::from_cell(element, &main_thread) };
-    // SAFETY: The caller passes its reference to the value.
-    let value = unsafe { ak::Utf16String::from_raw_owned(value) };
     change_an_attribute(&mut main_thread, element, index, value);
 }
 
@@ -1146,4 +1134,133 @@ pub unsafe extern "C" fn rust_dom_bump_dom_tree_version_for_attribute_change(ele
     // SAFETY: The element is live.
     let element = unsafe { NodeRef::from_cell(element, &main_thread) };
     bump_dom_tree_version_for_attribute_change(&mut main_thread, element);
+}
+
+// NB: The functions below are entry points for libweb_bindings_rust, which links libweb_rust and calls them as Rust
+//     functions rather than through C++.
+
+/// The local name of the element.
+///
+/// # Safety
+///
+/// The element must be live, and the call must be made on the main thread.
+pub unsafe fn element_local_name(element: &NodeCell) -> ak::Utf16FlyString {
+    // SAFETY: Guaranteed by the caller.
+    let main_thread = unsafe { main_thread() };
+    // SAFETY: The element is live.
+    let element = unsafe { NodeRef::from_cell(element, &main_thread) };
+    element
+        .element_core()
+        .expect("the node is an element")
+        .qualified_name()
+        .local_name()
+        .to_fly_string()
+}
+
+/// The value of the element's attribute whose namespace and local name are `namespace_uri` and `local_name`, or none
+/// where it has no such attribute.
+/// https://dom.spec.whatwg.org/#dom-element-getattributens
+///
+/// # Safety
+///
+/// The element must be live, and the call must be made on the main thread.
+pub unsafe fn element_get_attribute_ns(
+    element: &NodeCell,
+    namespace_uri: Option<&ak::Utf16FlyString>,
+    local_name: &ak::Utf16FlyString,
+) -> Option<ak::Utf16String> {
+    // SAFETY: Guaranteed by the caller.
+    let mut main_thread = unsafe { main_thread() };
+    // SAFETY: The element is live.
+    let element = unsafe { NodeRef::from_cell(element, &main_thread) };
+    // SAFETY: The caller lends the strings for the call.
+    let (namespace_uri, local_name) = unsafe {
+        (
+            namespace_uri.map(|namespace_uri| BorrowedString::from_raw(namespace_uri.raw_identity())),
+            BorrowedString::from_raw(local_name.raw_identity()),
+        )
+    };
+    // 1. Let attr be the result of getting an attribute given namespace, localName, and this.
+    // 2. If attr is null, return null.
+    let index = get_an_attribute_by_namespace_and_local_name(&mut main_thread, element, namespace_uri, local_name)?;
+    // 3. Return attr's value.
+    Some(attribute_value_at(element, index))
+}
+
+/// The value of the element's attribute whose qualified name is `qualified_name`, or none where it has no such
+/// attribute.
+/// https://dom.spec.whatwg.org/#dom-element-getattribute
+///
+/// # Safety
+///
+/// The element must be live, and the call must be made on the main thread.
+pub unsafe fn element_get_attribute(element: &NodeCell, qualified_name: &ak::Utf16String) -> Option<ak::Utf16String> {
+    // SAFETY: Guaranteed by the caller.
+    let mut main_thread = unsafe { main_thread() };
+    // SAFETY: The element is live.
+    let element = unsafe { NodeRef::from_cell(element, &main_thread) };
+    // SAFETY: The caller lends the string for the call.
+    let qualified_name = unsafe { BorrowedString::from_raw(qualified_name.raw_identity()) };
+    // 1. Let attr be the result of getting an attribute given qualifiedName and this.
+    // 2. If attr is null, return null.
+    let index = get_an_attribute_by_name(&mut main_thread, element, qualified_name)?;
+    // 3. Return attr's value.
+    Some(attribute_value_at(element, index))
+}
+
+/// The value of the attribute at `index` in the element's attribute list.
+fn attribute_value_at(element: NodeRef, index: usize) -> ak::Utf16String {
+    element
+        .element_core()
+        .expect("only an element has attributes")
+        .attributes()[index]
+        .value()
+        .to_utf16_string()
+}
+
+/// "Set an attribute value" with the element, `local_name` and `value`, and a null prefix and namespace.
+/// https://dom.spec.whatwg.org/#concept-element-attributes-set-value
+///
+/// # Safety
+///
+/// The element must be live, and the call must be made on the main thread.
+pub unsafe fn element_set_attribute_value(element: &NodeCell, local_name: &ak::Utf16FlyString, value: ak::Utf16String) {
+    // SAFETY: Guaranteed by the caller, who lends the local name for the call and passes the value.
+    unsafe { rust_dom_set_an_attribute_value(element, local_name.raw_identity(), value.into_raw(), 0, 0) }
+}
+
+/// "Remove an attribute by name" with `qualified_name` and the element.
+/// https://dom.spec.whatwg.org/#concept-element-attributes-remove-by-name
+///
+/// # Safety
+///
+/// The element must be live, and the call must be made on the main thread.
+pub unsafe fn element_remove_attribute(element: &NodeCell, qualified_name: &ak::Utf16FlyString) {
+    // SAFETY: Guaranteed by the caller, who lends the name for the call.
+    unsafe { rust_dom_remove_an_attribute_by_name(element, qualified_name.raw_identity()) };
+}
+
+/// The qualified name and the value of each attribute in the element's attribute list, in order.
+///
+/// # Safety
+///
+/// The element must be live, and the call must be made on the main thread.
+pub unsafe fn element_attributes(element: &NodeCell) -> Vec<(ak::Utf16FlyString, ak::Utf16String)> {
+    // SAFETY: Guaranteed by the caller.
+    let mut main_thread = unsafe { main_thread() };
+    // SAFETY: The element is live.
+    let element = unsafe { NodeRef::from_cell(element, &main_thread) };
+    synchronize_attribute(&mut main_thread, element, || true);
+    element
+        .element_core()
+        .expect("only an element has attributes")
+        .attributes()
+        .iter()
+        .map(|attribute| {
+            (
+                attribute.name().as_string().to_fly_string(),
+                attribute.value().to_utf16_string(),
+            )
+        })
+        .collect()
 }

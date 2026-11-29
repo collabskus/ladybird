@@ -253,7 +253,6 @@ public:
     WebIDL::ExceptionOr<GC::Ptr<Attr>> set_attribute_node(Attr&);
     WebIDL::ExceptionOr<GC::Ptr<Attr>> set_attribute_node_ns(Attr&);
 
-    void append_attribute(Attr&);
     void append_attribute(QualifiedName, Utf16String value);
     void ensure_attribute_capacity(size_t);
     void remove_attribute(Utf16FlyString const& name);
@@ -994,7 +993,6 @@ private:
     void synchronize_style_attribute() const;
     Optional<size_t> find_attribute_index(Utf16FlyString const& qualified_name) const;
     Optional<size_t> find_attribute_index_ns(Optional<Utf16FlyString> const&, Utf16FlyString const& local_name) const;
-    void change_attribute_value(GC::Ref<Attr>, Utf16String value);
     void remove_attribute_at(size_t index);
 
     using PseudoElementData = HashMap<CSS::PseudoElement, GC::Ref<PseudoElement>>;
@@ -1017,8 +1015,6 @@ private:
     void apply_computed_pseudo_element_styles_to_layout_nodes_if_needed(Layout::BegunRead const& read, CSS::RequiredInvalidationAfterStyleChange const&);
     void update_anchor_name_registry(CSS::ComputedValues const* old_computed_values, CSS::ComputedValues const& new_computed_values);
     void replace_installed_style(Layout::BegunRead const&, CSS::InstalledStyle);
-
-    WebIDL::ExceptionOr<GC::Ptr<Node>> insert_adjacent(Utf16View where, GC::Ref<Node> node);
 
     void enqueue_an_element_on_the_appropriate_element_queue();
 
@@ -1125,25 +1121,42 @@ inline bool Element::has_class(Utf16FlyString const& class_name, CaseSensitivity
 struct RustAttributeHooks {
     static void attribute_changed(Node*, QualifiedName::Impl*, size_t old_value, size_t new_value, u8 steps);
     static void synchronize_style_attribute(Node*);
+    static bool trusted_types_compliant_attribute_value(TrustedTypesScope*, Node*, QualifiedName::Impl*, size_t value, size_t* verified_value);
 };
 
-bool is_valid_namespace_prefix(Utf16View);
-bool is_valid_attribute_local_name(Utf16View);
-bool is_valid_element_local_name(Utf16View const&);
-
-enum class ValidationContext {
-    Attribute,
-    Element,
+// What a call into libweb_rust that can run the Trusted Types steps of an attribute keeps across the call, which it
+// hands to RustAttributeHooks::trusted_types_compliant_attribute_value().
+struct TrustedTypesScope {
+    // The exception the steps threw.
+    Optional<WebIDL::Exception> exception;
 };
+
+// Calls the libweb_rust predicate `predicate` with the code units of `string`.
+template<bool (*predicate)(u8 const*, u16 const*, size_t)>
+bool call_with_code_units(Utf16View const& string)
+{
+    if (string.has_latin1_storage())
+        return predicate(string.latin1_span().data(), nullptr, string.length_in_code_units());
+    return predicate(nullptr, reinterpret_cast<u16 const*>(string.utf16_span().data()), string.length_in_code_units());
+}
+
+// https://dom.spec.whatwg.org/#valid-attribute-local-name
+// NB: libweb_rust runs the algorithm, see Rust/src/dom/qualified_name.rs, as for the one below.
+inline bool is_valid_attribute_local_name(Utf16View const& local_name) { return call_with_code_units<RustFFI::rust_dom_is_valid_attribute_local_name>(local_name); }
+
+// https://dom.spec.whatwg.org/#valid-element-local-name
+inline bool is_valid_element_local_name(Utf16View const& name) { return call_with_code_units<RustFFI::rust_dom_is_valid_element_local_name>(name); }
+
+using ValidationContext = RustFFI::ValidationContext;
 
 enum class ValidateAndExtractError : u8 {
-    InvalidNamespacePrefix,
-    InvalidAttributeLocalName,
-    InvalidElementLocalName,
-    PrefixWithNullNamespace,
-    XMLPrefixWithNonXMLNamespace,
-    XMLNSPrefixWithNonXMLNSNamespace,
-    XMLNSNamespaceWithoutXMLNSPrefix,
+    InvalidNamespacePrefix = RustFFI::VALIDATE_AND_EXTRACT_INVALID_NAMESPACE_PREFIX,
+    InvalidAttributeLocalName = RustFFI::VALIDATE_AND_EXTRACT_INVALID_ATTRIBUTE_LOCAL_NAME,
+    InvalidElementLocalName = RustFFI::VALIDATE_AND_EXTRACT_INVALID_ELEMENT_LOCAL_NAME,
+    PrefixWithNullNamespace = RustFFI::VALIDATE_AND_EXTRACT_PREFIX_WITH_NULL_NAMESPACE,
+    XMLPrefixWithNonXMLNamespace = RustFFI::VALIDATE_AND_EXTRACT_XML_PREFIX_WITH_NON_XML_NAMESPACE,
+    XMLNSPrefixWithNonXMLNSNamespace = RustFFI::VALIDATE_AND_EXTRACT_XMLNS_PREFIX_WITH_NON_XMLNS_NAMESPACE,
+    XMLNSNamespaceWithoutXMLNSPrefix = RustFFI::VALIDATE_AND_EXTRACT_XMLNS_NAMESPACE_WITHOUT_XMLNS_PREFIX,
 };
 
 ErrorOr<QualifiedName, ValidateAndExtractError> validate_and_extract(Optional<Utf16FlyString> namespace_, Utf16FlyString const& qualified_name, ValidationContext context);

@@ -170,6 +170,9 @@ template<typename T, typename RustObject>
 inline constexpr bool is_shell_of_rust_object = sizeof(T) == sizeof(RustObject) && alignof(T) == alignof(RustObject)
     && !requires { requires IsSame<typename T::gc_allocator_marker, T>; } && !IsDestructible<T>;
 
+// The DOMException that libweb_rust's answer `validity` says to throw, if any.
+WebIDL::ExceptionOr<void> throw_if_not_valid(RustFFI::PreInsertValidity validity);
+
 class WEB_API Node : public EventTarget
     , public TreeNode<Node> {
     WEB_WRAPPABLE(Node, EventTarget);
@@ -305,14 +308,15 @@ public:
     WebIDL::ExceptionOr<GC::Ref<Node>> clone_single_node(Document&, GC::Ptr<HTML::CustomElementRegistry> fallback_registry) const;
     WebIDL::ExceptionOr<GC::Ref<Node>> clone_node(bool subtree);
 
-    WebIDL::ExceptionOr<void> move_node(Node& new_parent, Node* child);
-
     // NOTE: This is intended for the JS bindings.
     bool has_child_nodes() const { return has_children(); }
     GC::Ref<NodeList> child_nodes();
     GC::RootVector<GC::Ref<Node>> children_as_vector() const;
 
-    virtual Utf16FlyString node_name() const = 0;
+    // NB: Not pure, so that Node is not an abstract class: the node objects libweb_rust defines destroy the members of
+    //     Node with a call to its destructor (see DOM/NodeObjects.cpp), and a compiler may leave out the destructor
+    //     that destroys a complete object of an abstract class.
+    virtual Utf16FlyString node_name() const { VERIFY_NOT_REACHED(); }
 
     Utf16String base_uri() const;
 
@@ -360,7 +364,9 @@ public:
     Node& root() { return *m_core.root; }
     Node const& root() const { return *m_core.root; }
 
-    bool is_closed_shadow_hidden_from(Node const&) const;
+    // https://dom.spec.whatwg.org/#concept-closed-shadow-hidden
+    // NB: libweb_rust runs the algorithm, see Rust/src/dom/queries.rs.
+    bool is_closed_shadow_hidden_from(Node const& other) const { return RustFFI::rust_dom_is_closed_shadow_hidden_from(this, &other); }
 
     bool is_connected() const { return m_core.flags & RustFFI::NODE_IS_CONNECTED; }
     void set_is_connected(bool is_connected) { set_core_flag(RustFFI::NODE_IS_CONNECTED, is_connected); }
@@ -475,7 +481,6 @@ public:
     // could change what it sees, and this count answers "there is none in here" for a whole subtree
     // at once, so a read far away from the page's animations never looks at an animation.
     [[nodiscard]] u32 associated_animation_count_in_subtree() const { return m_associated_animation_count_in_subtree; }
-    void change_associated_animation_count_in_subtree(i32 delta);
 
     CSS::StyleScope& style_scope();
     CSS::StyleScope const& style_scope() const { return const_cast<Node*>(this)->style_scope(); }
@@ -503,7 +508,9 @@ public:
     using ChildrenToExclude = RustFFI::ChildrenToExclude;
     WebIDL::ExceptionOr<void> ensure_pre_insertion_validity(GC::Ref<Node> node, GC::Ptr<Node> child, ChildrenToExclude = ChildrenToExclude::Nothing) const;
 
-    bool is_host_including_inclusive_ancestor_of(Node const&) const;
+    // https://dom.spec.whatwg.org/#concept-tree-host-including-inclusive-ancestor
+    // NB: libweb_rust runs the algorithm, see Rust/src/dom/tree.rs.
+    bool is_host_including_inclusive_ancestor_of(Node const& other) const { return RustFFI::rust_dom_is_host_including_inclusive_ancestor_of(this, &other); }
 
     bool is_scripting_enabled() const;
     bool is_scripting_disabled() const;
@@ -533,6 +540,10 @@ public:
 
     void replace_all(GC::Ptr<Node>);
     void replace_all(GC::RootVector<GC::Ref<Node>>);
+    // Runs `method` of the ParentNode or ChildNode mixin, one that takes nodes and strings, on this with `nodes`.
+    // NB: libweb_rust runs the method steps, see Rust/src/dom/node_mixins.rs.
+    WebIDL::ExceptionOr<void> insert_nodes_or_strings(RustFFI::NodesOrStringsMethod method, ReadonlySpan<Variant<GC::Ref<Node>, Utf16String>> nodes);
+
     void string_replace_all(Utf16View);
     void string_replace_all(Utf16String);
 
@@ -548,25 +559,9 @@ public:
 
     size_t length() const;
 
-    Vector<GC::Ref<RegisteredObserver>>* registered_observer_list();
-    Vector<GC::Ref<RegisteredObserver>> const* registered_observer_list() const;
-
-    void add_registered_observer(RegisteredObserver&);
-    // Removes the registered observers for which callback answers true from the node's registered observer list.
-    template<typename Callback>
-    void remove_registered_observers_if(Callback callback)
-    {
-        auto* registered_observer_list = this->registered_observer_list();
-        if (!registered_observer_list)
-            return;
-        registered_observer_list->remove_all_matching(callback);
-        if (registered_observer_list->is_empty())
-            set_core_flag(RustFFI::NODE_HAS_REGISTERED_OBSERVERS, false);
-    }
-    // Whether the node or one of its ancestors has registered observers, which libweb_rust reads as well.
-    bool has_observed_inclusive_ancestor() const;
-
-    void queue_mutation_record(Utf16FlyString const& type, Optional<Utf16FlyString> const& attribute_name, Optional<Utf16FlyString> const& attribute_namespace, Optional<Utf16String> const& old_value, ReadonlySpan<GC::Ref<Node>> added_nodes, ReadonlySpan<GC::Ref<Node>> removed_nodes, Node* previous_sibling, Node* next_sibling);
+    // NB: libweb_rust keeps the registered observer list in the rare data and queues the mutation records, see
+    //     Rust/src/dom/mutation_observers.rs.
+    bool has_registered_observers() const { return m_core.flags & RustFFI::NODE_HAS_REGISTERED_OBSERVERS; }
 
     // https://dom.spec.whatwg.org/#concept-shadow-including-inclusive-descendant
     template<typename Callback>
@@ -640,11 +635,12 @@ protected:
         virtual void visit_edges(Cell::Visitor&);
         virtual size_t external_memory_size() const;
 
-        Optional<String> webdriver_node_id;
-
         // https://dom.spec.whatwg.org/#registered-observer-list
-        // "Nodes have a strong reference to registered observers in their registered observer list." https://dom.spec.whatwg.org/#garbage-collection
-        OwnPtr<Vector<GC::Ref<RegisteredObserver>>> registered_observer_list;
+        // NB: libweb_rust owns and traces the list, at RustFFI::RARE_DATA_REGISTERED_OBSERVER_LIST_OFFSET, see
+        //     Rust/src/dom/mutation_observers.rs.
+        RustFFI::RegisteredObserverList registered_observer_list {};
+
+        Optional<String> webdriver_node_id;
 
         GC::Member<NodeList> child_nodes;
         GC::Member<HTMLCollection> children;
@@ -693,6 +689,7 @@ protected:
     };
     [[nodiscard]] u8 layout_tree_update_reuse_reasons() const;
 
+    // NB: libweb_rust keeps the count, see Rust/src/dom/links.rs.
     u32 m_associated_animation_count_in_subtree { 0 };
     // The slot of the node directory that names the node by its unique id, or 0 before anything asked for the id.
     mutable u32 m_node_directory_slot { 0 };
@@ -719,19 +716,11 @@ private:
     bool schedule_list_item_renumber_for_removal();
     void report_removal_to_style_engine(Node& parent);
     void update_layout_tree_for_removal(Node& parent);
-    void add_transient_registered_observers(Node& parent);
-    void queue_tree_mutation_record_for_removal(Node& parent, GC::Ptr<Node> old_previous_sibling, GC::Ptr<Node> old_next_sibling);
-
-    void queue_tree_mutation_record(ReadonlySpan<GC::Ref<Node>> added_nodes, ReadonlySpan<GC::Ref<Node>> removed_nodes, Node* previous_sibling, Node* next_sibling);
-
     void append_child_impl(GC::Ref<Node>);
-    void prepare_to_unlink_child(Node&);
-    void account_for_linked_child(Node&);
 
     void begin_move(MoveScope&, Node& old_parent, Node& old_parent_root, Node& new_parent);
-    void after_move_unlink(Node& old_parent);
     void after_move_link(MoveScope&, Node& old_parent, Node& old_parent_root, Node& new_parent);
-    void end_move(MoveScope&, Node& old_parent, Node& new_parent, GC::Ptr<Node> old_previous_sibling, GC::Ptr<Node> old_next_sibling, GC::Ptr<Node> new_previous_sibling, GC::Ptr<Node> child);
+    void end_move(MoveScope&, Node& old_parent, Node& new_parent, GC::Ptr<Node> old_previous_sibling);
 
     mutable OwnPtr<RareData> m_rare_data;
 };

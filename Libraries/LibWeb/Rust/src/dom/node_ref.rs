@@ -31,6 +31,7 @@
 //! A `NodeRef` is laid out as a GC::Ref<DOM::Node>, so a span of those reads as a slice of them. It is neither Send
 //! nor Sync, so it stays on the main thread, which owns the DOM.
 
+use core::cell::Cell;
 use core::ptr::NonNull;
 
 use super::attr::AttrCore;
@@ -38,6 +39,7 @@ use super::attr::NAMED_NODE_MAP_CORE_OFFSET;
 use super::attr::NamedNodeMapCore;
 use super::element_core::ElementCore;
 use super::event_target::EventTargetRef;
+use super::mutation_observers::RareDataField;
 use super::node::Node;
 use super::node::NodeCell;
 use super::node::compress;
@@ -188,6 +190,22 @@ impl NodeRef {
             );
         }
         core::ptr::with_exposed_provenance(address)
+    }
+
+    /// The number of animations associated with the elements of the node's shadow-including inclusive subtree.
+    #[inline(always)]
+    pub(super) fn associated_animation_count_in_subtree(&self) -> &Cell<u32> {
+        // SAFETY: Every node starts with a NodePrefix, which Node.h asserts, and the node is alive for as long as the
+        //         reference is held.
+        &unsafe { prefix_of::<NodePrefix, _>(self.pinned_cell()) }.associated_animation_count_in_subtree
+    }
+
+    /// The node's rare data field, which C++ writes as it allocates the rare data.
+    #[inline(always)]
+    pub(super) fn rare_data(&self) -> &RareDataField {
+        // SAFETY: Every node starts with a NodePrefix, which Node.h asserts, and the node is alive for as long as the
+        //         reference is held.
+        &unsafe { prefix_of::<NodePrefix, _>(self.pinned_cell()) }.rare_data
     }
 
     /// The node's core, read for as long as the reference is borrowed, during which nothing may call into C++.

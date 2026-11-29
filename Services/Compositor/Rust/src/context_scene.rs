@@ -9,9 +9,7 @@
 use libcompositing_rust::display_list::commands::SpatialNodeIndex;
 use libcompositing_rust::display_list::layers::{LayerStack, UnvalidatedLayerPlan};
 use libcompositing_rust::display_list::placement::spatial_nodes_whose_scroll_offset_placement_leaves_out;
-use libcompositing_rust::scrolling::{
-    AccumulatedVisualContextTree, DisplayList, ScrollStateSnapshot, TransformWithOrigin,
-};
+use libcompositing_rust::scrolling::{DisplayList, ScrollStateSnapshot, TransformWithOrigin};
 use libcompositing_rust::time::MonotonicTime;
 use libcompositing_rust::visual_context::VisualContextTree;
 use libgfx_rust::{
@@ -46,14 +44,14 @@ struct HeldLayerPlan {
 #[derive(Default)]
 pub struct ContextScene {
     display_list: Option<Rc<DisplayList>>,
-    visual_context_tree: Option<AccumulatedVisualContextTree>,
+    visual_context_tree: Option<Arc<VisualContextTree>>,
     layer_plan: Option<HeldLayerPlan>,
     /// Whether the scene holds the display list and the tree of the update WebContent sent last, which the plans it
     /// sends with scroll states are of.
     holds_list_and_tree_sent_last: bool,
     async_visual_viewport_transform: Option<TransformWithOrigin>,
-    visual_context_tree_for_compositing: Option<AccumulatedVisualContextTree>,
-    sampled_visual_context_tree: Option<AccumulatedVisualContextTree>,
+    visual_context_tree_for_compositing: Option<Arc<VisualContextTree>>,
+    sampled_visual_context_tree: Option<Arc<VisualContextTree>>,
     visual_animation_sample_time_ns: Option<i64>,
     has_active_visual_animations: bool,
     /// The published tree with its visual viewport at identity, which plans of layers are made under and checked
@@ -65,10 +63,10 @@ pub struct ContextScene {
     layer_plan_sent_before: Option<HeldLayerPlan>,
     /// The tree of layer plans with its visual viewport at a raster scale other than 1, by that scale and the number of
     /// the copy of the tree of layer plans.
-    tree_at_raster_scale: Option<(i32, u64, AccumulatedVisualContextTree)>,
+    tree_at_raster_scale: Option<(i32, u64, Arc<VisualContextTree>)>,
     /// The tree frames raster with, with the visual animations sampled, by the number of its copy and the time of the
     /// sample.
-    sampled_raster_tree: Option<(u64, i64, AccumulatedVisualContextTree)>,
+    sampled_raster_tree: Option<(u64, i64, Arc<VisualContextTree>)>,
     /// The raster scale frames hold while the compositor zooms the page, or none at rest.
     raster_scale_while_zooming: Option<i32>,
 }
@@ -81,7 +79,7 @@ enum KeepsPlanSentAgain {
 
 /// What a frame rasters the page with, how it shows that raster, and the plan of the layers it rasters.
 pub struct RasterOfFrame {
-    pub visual_context_tree: AccumulatedVisualContextTree,
+    pub visual_context_tree: Arc<VisualContextTree>,
     pub raster_to_frame: Option<AffineTransform>,
     pub layer_plan: Option<ReceivedLayerPlan>,
     /// How many raster pixels the frame rasters each device pixel of the layout viewport at: a power of two, at which
@@ -179,56 +177,44 @@ fn raster_to_frame_through_visual_viewport(
         .then_some(Some(raster_to_frame))
 }
 
-fn update_visual_animation_sampling_state(
-    visual_context_tree: &AccumulatedVisualContextTree,
-    sample_time_ns: &mut Option<i64>,
-    has_active_animations: &mut bool,
-    now: MonotonicTime,
-) {
-    *has_active_animations = visual_context_tree.has_active_visual_animation_at(now.nanoseconds());
-    // A replacement tree can be presented before the next vsync. Keep the most recent sample so that presentation
-    // remains continuous, but sample dormant and completed descriptors at the current boundary when necessary.
-    if !visual_context_tree.has_visual_animations() {
-        *sample_time_ns = None;
-    } else if !*has_active_animations {
-        *sample_time_ns = Some(now.nanoseconds());
-    }
-}
-
 impl ContextScene {
     pub fn install(
         &mut self,
         display_list: Rc<DisplayList>,
-        visual_context_tree: AccumulatedVisualContextTree,
+        visual_context_tree: Arc<VisualContextTree>,
         now: MonotonicTime,
     ) {
         self.display_list = Some(display_list);
+        self.take_visual_context_tree(visual_context_tree, now);
+    }
+
+    fn take_visual_context_tree(&mut self, visual_context_tree: Arc<VisualContextTree>, now: MonotonicTime) {
         self.set_aside_layer_plan();
         self.take_visual_context_tree_unless_content_is_unchanged(visual_context_tree);
-        update_visual_animation_sampling_state(
-            self.visual_context_tree.as_ref().unwrap(),
-            &mut self.visual_animation_sample_time_ns,
-            &mut self.has_active_visual_animations,
-            now,
-        );
+        let visual_context_tree = self.visual_context_tree.as_ref().unwrap();
+        self.has_active_visual_animations = visual_context_tree.has_active_visual_animation_at(now.nanoseconds());
+        // A replacement tree can be presented before the next vsync. Keep the most recent sample so that presentation
+        // remains continuous, but sample dormant and completed descriptors at the current boundary when necessary.
+        if !visual_context_tree.has_visual_animations() {
+            self.visual_animation_sample_time_ns = None;
+        } else if !self.has_active_visual_animations {
+            self.visual_animation_sample_time_ns = Some(now.nanoseconds());
+        }
     }
 
     // Keeping the held tree keeps what frames cached under the number of its copy, and the main thread publishes most
     // lists with the content of the tree before.
-    fn take_visual_context_tree_unless_content_is_unchanged(
-        &mut self,
-        visual_context_tree: AccumulatedVisualContextTree,
-    ) {
+    fn take_visual_context_tree_unless_content_is_unchanged(&mut self, visual_context_tree: Arc<VisualContextTree>) {
         if self
             .visual_context_tree
             .as_ref()
-            .is_some_and(|held| held.as_arc().has_same_content_as(visual_context_tree.as_arc()))
+            .is_some_and(|held| held.has_same_content_as(&visual_context_tree))
         {
             return;
         }
         self.invalidate_visual_context_tree_for_compositing();
         self.tree_of_layer_plans = Some(VisualContextTree::tree_of_layer_plans_for(
-            visual_context_tree.as_arc(),
+            &visual_context_tree,
             self.tree_of_layer_plans.as_ref(),
         ));
         self.visual_context_tree = Some(visual_context_tree);
@@ -237,16 +223,16 @@ impl ContextScene {
     /// Returns false, leaving everything as it was, for a tree that does not fit the installed display list.
     pub fn replace_visual_context_tree(
         &mut self,
-        visual_context_tree: AccumulatedVisualContextTree,
+        visual_context_tree: Arc<VisualContextTree>,
         now: MonotonicTime,
     ) -> bool {
         if self.display_list.as_ref().is_none_or(|list| {
-            list.compatible_visual_context_tree_structural_epoch() != visual_context_tree.structural_epoch()
+            list.compatible_visual_context_tree_structural_epoch() != visual_context_tree.structural_epoch
         }) {
             let _ = writeln!(
                 std::io::stderr(),
                 "Compositor: Dropping stale visual context tree update (tree epoch {}, display list epoch {})",
-                visual_context_tree.structural_epoch(),
+                visual_context_tree.structural_epoch,
                 self.display_list
                     .as_ref()
                     .map_or(0, |list| list.compatible_visual_context_tree_structural_epoch())
@@ -256,7 +242,7 @@ impl ContextScene {
         if self
             .display_list
             .as_ref()
-            .is_some_and(|list| !visual_context_tree.has_every_node_the_runs_of_display_list_name(list))
+            .is_some_and(|list| !visual_context_tree.display_list_references_only_live_nodes(list.storage().runs()))
         {
             let _ = writeln!(
                 std::io::stderr(),
@@ -264,25 +250,18 @@ impl ContextScene {
             );
             return false;
         }
-        if self.display_list.as_ref().is_some_and(|list| {
-            !list
-                .storage()
-                .effect_clip_plan_holds_under(visual_context_tree.as_arc())
-        }) {
+        if self
+            .display_list
+            .as_ref()
+            .is_some_and(|list| !list.storage().effect_clip_plan_holds_under(&visual_context_tree))
+        {
             let _ = writeln!(
                 std::io::stderr(),
                 "Compositor: Dropping visual context tree update that nests the effects of the display list otherwise"
             );
             return false;
         }
-        self.set_aside_layer_plan();
-        self.take_visual_context_tree_unless_content_is_unchanged(visual_context_tree);
-        update_visual_animation_sampling_state(
-            self.visual_context_tree.as_ref().unwrap(),
-            &mut self.visual_animation_sample_time_ns,
-            &mut self.has_active_visual_animations,
-            now,
-        );
+        self.take_visual_context_tree(visual_context_tree, now);
         true
     }
 
@@ -393,25 +372,25 @@ impl ContextScene {
     pub fn display_list(&self) -> &Option<Rc<DisplayList>> {
         &self.display_list
     }
-    pub fn visual_context_tree(&self) -> &Option<AccumulatedVisualContextTree> {
+    pub fn visual_context_tree(&self) -> &Option<Arc<VisualContextTree>> {
         &self.visual_context_tree
     }
 
-    pub fn current_visual_context_tree(&self) -> &AccumulatedVisualContextTree {
+    pub fn current_visual_context_tree(&self) -> &Arc<VisualContextTree> {
         assert!(self.display_list.is_some());
         assert!(self.visual_context_tree.is_some());
         self.visual_context_tree.as_ref().unwrap()
     }
 
-    pub fn visual_context_tree_for_compositing(&mut self) -> &AccumulatedVisualContextTree {
+    pub fn visual_context_tree_for_compositing(&mut self) -> &Arc<VisualContextTree> {
         if let Some(transform) = self.async_visual_viewport_transform
             && self.visual_context_tree_for_compositing.is_none()
         {
             self.sampled_visual_context_tree = None;
-            self.visual_context_tree_for_compositing = Some(
+            self.visual_context_tree_for_compositing = Some(Arc::new(
                 self.current_visual_context_tree()
                     .with_visual_viewport_transform(&transform),
-            );
+            ));
         }
         let unsampled_tree = self
             .visual_context_tree_for_compositing
@@ -421,7 +400,8 @@ impl ContextScene {
             return unsampled_tree;
         };
         if self.sampled_visual_context_tree.is_none() {
-            self.sampled_visual_context_tree = Some(unsampled_tree.with_visual_animation_samples(sample_time_ns));
+            self.sampled_visual_context_tree =
+                Some(Arc::new(unsampled_tree.with_visual_animation_samples(sample_time_ns)));
         }
         self.sampled_visual_context_tree.as_ref().unwrap()
     }
@@ -476,26 +456,27 @@ impl ContextScene {
         held != self.raster_scale_of_frames()
     }
 
-    fn sampled_tree_at_raster_scale(&mut self, raster_scale: i32) -> AccumulatedVisualContextTree {
-        let tree_of_layer_plans = AccumulatedVisualContextTree::from_arc(
-            self.tree_of_layer_plans
-                .clone()
-                .expect("a frame draws a scene that holds a tree"),
-        );
+    fn sampled_tree_at_raster_scale(&mut self, raster_scale: i32) -> Arc<VisualContextTree> {
+        let tree_of_layer_plans = self
+            .tree_of_layer_plans
+            .clone()
+            .expect("a frame draws a scene that holds a tree");
         let tree = if raster_scale == 1 {
             self.tree_at_raster_scale = None;
             tree_of_layer_plans
         } else {
-            let copy_of_tree_of_layer_plans = tree_of_layer_plans.as_arc().copy.number();
+            let copy_of_tree_of_layer_plans = tree_of_layer_plans.copy.number();
             match &self.tree_at_raster_scale {
                 Some((scale, copy, tree)) if *scale == raster_scale && *copy == copy_of_tree_of_layer_plans => {
                     tree.clone()
                 }
                 _ => {
-                    let tree = tree_of_layer_plans.with_visual_viewport_transform(&TransformWithOrigin {
-                        matrix: scale_matrix(raster_scale as f32, raster_scale as f32, 1.0),
-                        origin: FloatPoint::default(),
-                    });
+                    let tree = Arc::new(
+                        tree_of_layer_plans.with_visual_viewport_transform(&TransformWithOrigin {
+                            matrix: scale_matrix(raster_scale as f32, raster_scale as f32, 1.0),
+                            origin: FloatPoint::default(),
+                        }),
+                    );
                     self.tree_at_raster_scale = Some((raster_scale, copy_of_tree_of_layer_plans, tree.clone()));
                     tree
                 }
@@ -504,14 +485,14 @@ impl ContextScene {
         let Some(sample_time_ns) = self.visual_animation_sample_time_ns else {
             return tree;
         };
-        let copy = tree.as_arc().copy.number();
+        let copy = tree.copy.number();
         if let Some((sampled_copy, sampled_time_ns, sampled)) = &self.sampled_raster_tree
             && *sampled_copy == copy
             && *sampled_time_ns == sample_time_ns
         {
             return sampled.clone();
         }
-        let sampled = tree.with_visual_animation_samples(sample_time_ns);
+        let sampled = Arc::new(tree.with_visual_animation_samples(sample_time_ns));
         self.sampled_raster_tree = Some((copy, sample_time_ns, sampled.clone()));
         sampled
     }
@@ -670,28 +651,26 @@ mod tests {
     const VIEWPORT: IntRect = IntRect::new(0, 0, 800, 600);
     const DISPLAY_LIST_ID: u64 = 7;
 
+    fn fill_of(rect: IntRect) -> FillRect {
+        FillRect {
+            rect,
+            color: Color::from_rgb(0, 128, 0),
+            compositing_and_blending_operator: CompositingAndBlendingOperator::Normal,
+            background_color_animation_effect: EffectNodeIndex::NONE,
+        }
+    }
+
     fn list_of_rects(tree: &Arc<VisualContextTree>, rect_count: usize) -> Arc<DisplayListStorage> {
         let mut builder = DisplayListBuilder::new();
         for _ in 0..rect_count {
-            builder.append(
-                &FillRect {
-                    rect: IntRect::new(10, 10, 100, 100),
-                    color: Color::from_rgb(0, 128, 0),
-                    compositing_and_blending_operator: CompositingAndBlendingOperator::Normal,
-                    background_color_animation_effect: EffectNodeIndex::NONE,
-                },
-                &[],
-                ContextRef::default(),
-            );
+            builder.append(&fill_of(IntRect::new(10, 10, 100, 100)), &[], ContextRef::default());
         }
         DisplayListStorage::recorded(&builder.finish(), tree.clone())
     }
 
-    fn scene_with_one_rect() -> (ContextScene, Arc<DisplayListStorage>, Arc<VisualContextTree>) {
-        let tree = Arc::new(VisualContextTree::create_identity());
-        let list = list_of_rects(&tree, 1);
+    fn scene_installing(list: Arc<DisplayListStorage>, tree: Arc<VisualContextTree>) -> ContextScene {
         let display_list = DisplayList::new(
-            list.clone(),
+            list,
             DISPLAY_LIST_ID,
             tree.structural_epoch,
             None,
@@ -699,12 +678,14 @@ mod tests {
             Default::default(),
         );
         let mut scene = ContextScene::default();
-        scene.install(
-            Rc::new(display_list),
-            AccumulatedVisualContextTree::from_arc(tree.clone()),
-            MonotonicTime::default(),
-        );
-        (scene, list, tree)
+        scene.install(Rc::new(display_list), tree, MonotonicTime::default());
+        scene
+    }
+
+    fn scene_with_one_rect() -> (ContextScene, Arc<DisplayListStorage>, Arc<VisualContextTree>) {
+        let tree = Arc::new(VisualContextTree::create_identity());
+        let list = list_of_rects(&tree, 1);
+        (scene_installing(list.clone(), tree.clone()), list, tree)
     }
 
     // A plan as the compositor receives it from WebContent.
@@ -794,19 +775,17 @@ mod tests {
     const BOX_BELOW_SCREEN: IntRect = IntRect::new(100, 1500, 50, 50);
     const RUNS_FOREVER: f64 = f64::INFINITY;
 
-    fn fill_of(rect: IntRect) -> FillRect {
-        FillRect {
-            rect,
-            color: Color::from_rgb(0, 128, 0),
-            compositing_and_blending_operator: CompositingAndBlendingOperator::Normal,
-            background_color_animation_effect: EffectNodeIndex::NONE,
-        }
-    }
-
     // A box of the document that an animation of one-second iterations, from time zero, fades out.
     struct FadingBox {
         rect: IntRect,
         iteration_count: f64,
+    }
+
+    const fn fading_forever(rect: IntRect) -> FadingBox {
+        FadingBox {
+            rect,
+            iteration_count: RUNS_FOREVER,
+        }
     }
 
     // A scene of a document that scrolls by up to 2000 px and holds `boxes`, with the plan of its layers where
@@ -884,20 +863,7 @@ mod tests {
         tree.set_visual_animations(animations);
         let tree = Arc::new(tree);
         let list = DisplayListStorage::recorded(&builder.finish(), tree.clone());
-        let display_list = DisplayList::new(
-            list.clone(),
-            DISPLAY_LIST_ID,
-            tree.structural_epoch,
-            None,
-            None,
-            Default::default(),
-        );
-        let mut scene = ContextScene::default();
-        scene.install(
-            Rc::new(display_list),
-            AccumulatedVisualContextTree::from_arc(tree.clone()),
-            MonotonicTime::default(),
-        );
+        let mut scene = scene_installing(list.clone(), tree.clone());
         if takes_plan {
             let planned = InputsOfLayerPlan::new(list, tree, &[], VIEWPORT).plan();
             assert_eq!(planned.stack.why_list_is_one_layer, None);
@@ -907,6 +873,13 @@ mod tests {
             );
         }
         scene
+    }
+
+    fn view_through(scene: &mut ContextScene, visual_viewport: FloatMatrix4x4) {
+        scene.set_async_visual_viewport_transform(TransformWithOrigin {
+            matrix: visual_viewport,
+            origin: FloatPoint::default(),
+        });
     }
 
     fn needs_frame(scene: &ContextScene, document_scrolled_by: f32, viewport_size: IntSize, now_ns: i64) -> bool {
@@ -924,10 +897,7 @@ mod tests {
 
     #[test]
     fn every_active_animation_needs_frames_without_a_plan_made_for_the_viewport() {
-        let box_below_screen = [FadingBox {
-            rect: BOX_BELOW_SCREEN,
-            iteration_count: RUNS_FOREVER,
-        }];
+        let box_below_screen = [fading_forever(BOX_BELOW_SCREEN)];
         assert!(needs_frame(
             &scene_with_fading_boxes(&box_below_screen, false),
             0.0,
@@ -947,58 +917,31 @@ mod tests {
 
     #[test]
     fn an_animation_below_the_viewport_needs_frames_once_scrolled_into_view() {
-        let scene = scene_with_fading_boxes(
-            &[FadingBox {
-                rect: BOX_BELOW_SCREEN,
-                iteration_count: RUNS_FOREVER,
-            }],
-            true,
-        );
+        let scene = scene_with_fading_boxes(&[fading_forever(BOX_BELOW_SCREEN)], true);
         assert!(!needs_frame(&scene, 0.0, VIEWPORT_SIZE, 0));
         assert!(needs_frame(&scene, 1200.0, VIEWPORT_SIZE, 0));
     }
 
     #[test]
     fn a_zoomed_in_visual_viewport_needs_frames_only_for_animations_it_shows() {
-        let mut scene = scene_with_fading_boxes(
-            &[FadingBox {
-                rect: BOX_ON_SCREEN,
-                iteration_count: RUNS_FOREVER,
-            }],
-            true,
-        );
+        let mut scene = scene_with_fading_boxes(&[fading_forever(BOX_ON_SCREEN)], true);
         assert!(needs_frame(&scene, 0.0, VIEWPORT_SIZE, 0));
         // Zoomed in on the top left quarter of the layout viewport, away from the box.
-        scene.set_async_visual_viewport_transform(TransformWithOrigin {
-            matrix: scale_matrix(2.0, 2.0, 1.0),
-            origin: FloatPoint::default(),
-        });
+        view_through(&mut scene, scale_matrix(2.0, 2.0, 1.0));
         assert!(!needs_frame(&scene, 0.0, VIEWPORT_SIZE, 0));
         // Panned to the bottom right quarter, which shows the box.
         let mut panned = scale_matrix(2.0, 2.0, 1.0);
         panned.elements[0][3] = -800.0;
         panned.elements[1][3] = -600.0;
-        scene.set_async_visual_viewport_transform(TransformWithOrigin {
-            matrix: panned,
-            origin: FloatPoint::default(),
-        });
+        view_through(&mut scene, panned);
         assert!(needs_frame(&scene, 0.0, VIEWPORT_SIZE, 0));
     }
 
     #[test]
     fn a_zoomed_out_visual_viewport_needs_frames_for_every_active_animation() {
-        let mut scene = scene_with_fading_boxes(
-            &[FadingBox {
-                rect: BOX_BELOW_SCREEN,
-                iteration_count: RUNS_FOREVER,
-            }],
-            true,
-        );
+        let mut scene = scene_with_fading_boxes(&[fading_forever(BOX_BELOW_SCREEN)], true);
         assert!(!needs_frame(&scene, 0.0, VIEWPORT_SIZE, 0));
-        scene.set_async_visual_viewport_transform(TransformWithOrigin {
-            matrix: scale_matrix(0.5, 0.5, 1.0),
-            origin: FloatPoint::default(),
-        });
+        view_through(&mut scene, scale_matrix(0.5, 0.5, 1.0));
         assert!(needs_frame(&scene, 0.0, VIEWPORT_SIZE, 0));
     }
 
@@ -1010,10 +953,7 @@ mod tests {
                     rect: BOX_ON_SCREEN,
                     iteration_count: 1.0,
                 },
-                FadingBox {
-                    rect: BOX_BELOW_SCREEN,
-                    iteration_count: RUNS_FOREVER,
-                },
+                fading_forever(BOX_BELOW_SCREEN),
             ],
             true,
         );

@@ -77,6 +77,7 @@
 #include <LibWeb/DOM/MutationType.h>
 #include <LibWeb/DOM/NamedNodeMap.h>
 #include <LibWeb/DOM/Range.h>
+#include <LibWeb/DOM/RootedNodeList.h>
 #include <LibWeb/DOM/SelectorQuery.h>
 #include <LibWeb/DOM/ShadowRoot.h>
 #include <LibWeb/DOM/Text.h>
@@ -173,17 +174,6 @@
 #include <LibWebCommon/PixelUnits.h>
 
 namespace Web::DOM {
-
-extern "C" {
-
-// Called by Bindings/Rust/src/dom/element.rs.
-FlatPtr web_dom_element_local_name(Element const*);
-FlatPtr web_dom_element_get_attribute_ns(Element const*, FlatPtr namespace_, FlatPtr name);
-void web_dom_element_set_attribute_value(Element*, FlatPtr name, FlatPtr value);
-void web_dom_element_remove_attribute(Element*, FlatPtr name);
-void web_dom_element_for_each_attribute(Element const*, void* callback, void (*on_attribute)(void*, FlatPtr name, FlatPtr value));
-void web_dom_element_attribute(Element*, ReadonlyBytes name, void* value, void (*on_value)(void*, FlatPtr));
-}
 
 #if ARCH(X86_64) && !defined(AK_OS_WINDOWS)
 static_assert(sizeof(Element) == 296);
@@ -418,9 +408,7 @@ void RustAttributeHooks::attribute_changed(Node* node, QualifiedName::Impl* name
     if (steps & RustFFI::ATTRIBUTE_CHANGE_NOTIFY_EDITING_HISTORY)
         element.document().editing_history_if_exists()->notify_dom_mutation();
 
-    // 1. Queue a mutation record of "attributes" for element with attribute’s local name, attribute’s namespace, oldValue, « », « », null, and null.
-    if (steps & RustFFI::ATTRIBUTE_CHANGE_QUEUE_MUTATION_RECORD)
-        element.queue_mutation_record(MutationType::attributes, name.local_name(), name.namespace_(), old_value, {}, {}, nullptr, nullptr);
+    // NB: libweb_rust queues the mutation record of step 1 before this, see Rust/src/dom/attributes.rs.
 
     // 2. If element is custom, then enqueue a custom element callback reaction with element, callback name "attributeChangedCallback",
     //    and « attribute’s local name, oldValue, newValue, attribute’s namespace ».
@@ -438,6 +426,18 @@ void RustAttributeHooks::attribute_changed(Node* node, QualifiedName::Impl* name
 void RustAttributeHooks::synchronize_style_attribute(Node* node)
 {
     static_cast<Element&>(*node).synchronize_style_attribute();
+}
+
+bool RustAttributeHooks::trusted_types_compliant_attribute_value(TrustedTypesScope* scope, Node* node, QualifiedName::Impl* name_parts, size_t value, size_t* verified_value)
+{
+    QualifiedName name { *name_parts };
+    auto result = TrustedTypes::get_trusted_types_compliant_attribute_value(name.local_name(), name.namespace_(), static_cast<Element&>(*node), Utf16String::from_raw(value));
+    if (result.is_error()) {
+        scope->exception = result.release_error();
+        return false;
+    }
+    *verified_value = result.release_value().into_raw();
+    return true;
 }
 
 // https://dom.spec.whatwg.org/#concept-element-attributes-get-by-name
@@ -873,7 +873,7 @@ GC::Ptr<Attr> Element::get_attribute_node(Utf16FlyString const& name) const
     // The getAttributeNode(qualifiedName) method steps are to return the result of getting an attribute given qualifiedName and this.
     if (!find_attribute_index(name).has_value())
         return {};
-    return const_cast<Element&>(*this).attributes()->get_attribute(name);
+    return const_cast<Element&>(*this).attributes()->get_named_item(name);
 }
 
 // https://dom.spec.whatwg.org/#dom-element-getattributenodens
@@ -882,121 +882,17 @@ GC::Ptr<Attr> Element::get_attribute_node_ns(Optional<Utf16FlyString> const& nam
     // The getAttributeNodeNS(namespace, localName) method steps are to return the result of getting an attribute given namespace, localName, and this.
     if (!find_attribute_index_ns(namespace_, name).has_value())
         return {};
-    return const_cast<Element&>(*this).attributes()->get_attribute_ns(namespace_, name);
-}
-
-// https://dom.spec.whatwg.org/#valid-namespace-prefix
-bool is_valid_namespace_prefix(Utf16View prefix)
-{
-    // A string is a valid namespace prefix if its length is at least 1 and it does not contain ASCII whitespace, U+0000 NULL, U+002F (/), or U+003E (>).
-    constexpr Array<u32, 8> INVALID_NAMESPACE_PREFIX_CHARACTERS { '\t', '\n', '\f', '\r', ' ', '\0', '/', '>' };
-    return !prefix.is_empty() && !prefix.contains_any_of(INVALID_NAMESPACE_PREFIX_CHARACTERS);
-}
-
-// https://dom.spec.whatwg.org/#valid-attribute-local-name
-bool is_valid_attribute_local_name(Utf16View local_name)
-{
-    // A string is a valid attribute local name if its length is at least 1 and it does not contain ASCII whitespace, U+0000 NULL, U+002F (/), U+003D (=), or U+003E (>).
-    constexpr Array<u32, 9> INVALID_ATTRIBUTE_LOCAL_NAME_CHARACTERS { '\t', '\n', '\f', '\r', ' ', '\0', '/', '=', '>' };
-    return !local_name.is_empty() && !local_name.contains_any_of(INVALID_ATTRIBUTE_LOCAL_NAME_CHARACTERS);
-}
-
-bool is_valid_element_local_name(Utf16View const& name)
-{
-    // 1. If name’s length is 0, then return false.
-    if (name.is_empty())
-        return false;
-
-    // 2. If name’s 0th code point is an ASCII alpha, then:
-    auto first_code_point = *name.begin();
-    if (is_ascii_alpha(first_code_point)) {
-        // 1. If name contains ASCII whitespace, U+0000 NULL, U+002F (/), or U+003E (>), then return false.
-        for (auto code_point : name) {
-            if (first_is_one_of(code_point, u'\t', u'\n', u'\f', u'\r', u' ', u'\0', u'/', u'>'))
-                return false;
-        }
-
-        // 2. Return true.
-        return true;
-    }
-
-    // 3. If name’s 0th code point is not U+003A (:), U+005F (_), or in the range U+0080 to U+10FFFF, inclusive, then return false.
-    if (!first_is_one_of(first_code_point, 0x003Au, 0x005Fu) && (first_code_point < 0x0080 || first_code_point > 0x10FFFF))
-        return false;
-
-    // 4. If name’s subsequent code points, if any, are not ASCII alphas, ASCII digits, U+002D (-), U+002E (.), U+003A (:), U+005F (_), or in the range U+0080 to U+10FFFF, inclusive, then return false.
-    for (auto code_point : name.unicode_substring_view(1)) {
-        if (!is_ascii_alpha(code_point) && !is_ascii_digit(code_point) && !first_is_one_of(code_point, 0X002Du, 0X002Eu, 0X003Au, 0X005Fu) && (code_point < 0x0080 || code_point > 0x10FFFF))
-            return false;
-    }
-
-    // 5. Return true.
-    return true;
+    return const_cast<Element&>(*this).attributes()->get_named_item_ns(namespace_, name);
 }
 
 // https://dom.spec.whatwg.org/#validate-and-extract
 ErrorOr<QualifiedName, ValidateAndExtractError> validate_and_extract(Optional<Utf16FlyString> namespace_, Utf16FlyString const& qualified_name, ValidationContext context)
 {
-    // To validate and extract a namespace and qualifiedName, run these steps:
-
-    // 1. If namespace is the empty string, then set it to null.
-    if (namespace_.has_value() && namespace_.value().is_empty())
-        namespace_ = {};
-
-    // 2. Let prefix be null.
-    Optional<Utf16View> prefix_view = {};
-
-    // 3. Let localName be qualifiedName.
-    auto qualified_name_view = qualified_name.view();
-    auto local_name_view = qualified_name_view;
-
-    // 4. If qualifiedName contains a U+003A (:):
-    auto colon_position = qualified_name_view.find_code_unit_offset(':');
-    if (colon_position.has_value()) {
-        // 1. Set prefix to the part of qualifiedName before the first U+003A (:).
-        prefix_view = qualified_name_view.substring_view(0, *colon_position);
-
-        // 2. Set localName to the part of qualifiedName after the first U+003A (:).
-        local_name_view = qualified_name_view.substring_view(*colon_position + 1);
-
-        // 3. If prefix is not a valid namespace prefix, then throw an "InvalidCharacterError" DOMException.
-        if (!is_valid_namespace_prefix(*prefix_view))
-            return ValidateAndExtractError::InvalidNamespacePrefix;
-    }
-
-    // 5. Assert: prefix is either null or a valid namespace prefix.
-    ASSERT(!prefix_view.has_value() || is_valid_namespace_prefix(*prefix_view));
-
-    // 6. If context is "attribute" and localName is not a valid attribute local name, then throw an "InvalidCharacterError" DOMException.
-    if (context == ValidationContext::Attribute && !is_valid_attribute_local_name(local_name_view))
-        return ValidateAndExtractError::InvalidAttributeLocalName;
-
-    // 7. If context is "element" and localName is not a valid element local name, then throw an "InvalidCharacterError" DOMException.
-    if (context == ValidationContext::Element && !is_valid_element_local_name(local_name_view))
-        return ValidateAndExtractError::InvalidElementLocalName;
-
-    // 8. If prefix is non-null and namespace is null, then throw a "NamespaceError" DOMException.
-    if (prefix_view.has_value() && !namespace_.has_value())
-        return ValidateAndExtractError::PrefixWithNullNamespace;
-
-    // 9. If prefix is "xml" and namespace is not the XML namespace, then throw a "NamespaceError" DOMException.
-    if (prefix_view.has_value() && *prefix_view == u"xml"sv && namespace_ != Namespace::XML)
-        return ValidateAndExtractError::XMLPrefixWithNonXMLNamespace;
-
-    // 10. If either qualifiedName or prefix is "xmlns" and namespace is not the XMLNS namespace, then throw a "NamespaceError" DOMException.
-    if ((qualified_name_view == u"xmlns"sv || (prefix_view.has_value() && *prefix_view == u"xmlns"sv)) && namespace_ != Namespace::XMLNS)
-        return ValidateAndExtractError::XMLNSPrefixWithNonXMLNSNamespace;
-
-    // 11. If namespace is the XMLNS namespace and neither qualifiedName nor prefix is "xmlns", then throw a "NamespaceError" DOMException.
-    if (namespace_ == Namespace::XMLNS && !(qualified_name_view == u"xmlns"sv || (prefix_view.has_value() && *prefix_view == u"xmlns"sv)))
-        return ValidateAndExtractError::XMLNSNamespaceWithoutXMLNSPrefix;
-
-    // 12. Return (namespace, prefix, localName).
-    auto local_name = colon_position.has_value() ? Utf16FlyString::from_utf16(local_name_view) : qualified_name;
-    Optional<Utf16FlyString> prefix;
-    if (prefix_view.has_value())
-        prefix = Utf16FlyString::from_utf16(*prefix_view);
-    return QualifiedName { local_name, prefix, namespace_ };
+    // NB: libweb_rust runs the algorithm, see Rust/src/dom/qualified_name.rs, and says which exception to throw.
+    auto extracted = RustFFI::rust_dom_validate_and_extract(namespace_.has_value() ? namespace_->raw_identity() : 0, qualified_name.raw_identity(), context);
+    if (extracted.error != 0)
+        return static_cast<ValidateAndExtractError>(extracted.error);
+    return QualifiedName { *extracted.name, QualifiedName::AdoptReference };
 }
 
 GC::Ref<WebIDL::DOMException> validate_and_extract_error_to_dom_exception(ValidateAndExtractError error)
@@ -1027,23 +923,9 @@ void Element::set_attribute_ns(QualifiedName const& qualified_name, Utf16String 
 }
 
 // https://dom.spec.whatwg.org/#concept-element-attributes-append
-void Element::append_attribute(Attr& attribute)
-{
-    attributes()->append_attribute(GC::Ref { attribute });
-}
-
-// https://dom.spec.whatwg.org/#concept-element-attributes-append
 void Element::append_attribute(QualifiedName name, Utf16String value)
 {
     RustFFI::rust_dom_append_an_attribute(this, const_cast<QualifiedName::Impl*>(name.identity()), move(value).into_raw());
-}
-
-// https://dom.spec.whatwg.org/#concept-element-attributes-change
-void Element::change_attribute_value(GC::Ref<Attr> attribute_node, Utf16String value)
-{
-    auto index = find_attribute_index_ns(attribute_node->namespace_uri(), attribute_node->local_name());
-    VERIFY(index.has_value());
-    RustFFI::rust_dom_change_an_attribute(this, *index, move(value).into_raw());
 }
 
 // https://dom.spec.whatwg.org/#concept-element-attributes-set-value
@@ -1061,14 +943,14 @@ void Element::set_attribute_value(Utf16FlyString const& local_name, Utf16String 
 WebIDL::ExceptionOr<GC::Ptr<Attr>> Element::set_attribute_node(Attr& attr)
 {
     // The setAttributeNode(attr) and setAttributeNodeNS(attr) methods steps are to return the result of setting an attribute given attr and this.
-    return attributes()->set_attribute(GC::Ref { attr });
+    return attributes()->set_named_item(attr);
 }
 
 // https://dom.spec.whatwg.org/#dom-element-setattributenodens
 WebIDL::ExceptionOr<GC::Ptr<Attr>> Element::set_attribute_node_ns(Attr& attr)
 {
     // The setAttributeNode(attr) and setAttributeNodeNS(attr) methods steps are to return the result of setting an attribute given attr and this.
-    return attributes()->set_attribute(GC::Ref { attr });
+    return attributes()->set_named_item(attr);
 }
 
 // https://dom.spec.whatwg.org/#dom-element-removeattribute
@@ -2271,7 +2153,7 @@ void Element::set_shadow_root(GC::Ptr<ShadowRoot> shadow_root)
         return;
     if (m_element_core.shadow_root) {
         if (auto count = m_element_core.shadow_root->associated_animation_count_in_subtree())
-            change_associated_animation_count_in_subtree(-static_cast<i32>(count));
+            RustFFI::rust_dom_change_associated_animation_count(this, -static_cast<i32>(count));
         if (is_connected()) {
             m_element_core.shadow_root->detach_remaining_layout_nodes_for_removal();
             CSS::record_subtree_disconnecting(*m_element_core.shadow_root);
@@ -2299,7 +2181,7 @@ void Element::set_shadow_root(GC::Ptr<ShadowRoot> shadow_root)
         // first needs it, so that a root that stays empty is named too.
         CSS::record_shadow_root_connected(*m_element_core.shadow_root);
         if (auto count = m_element_core.shadow_root->associated_animation_count_in_subtree())
-            change_associated_animation_count_in_subtree(count);
+            RustFFI::rust_dom_change_associated_animation_count(this, static_cast<i32>(count));
     }
     set_needs_layout_tree_update(true, SetNeedsLayoutTreeUpdateReason::ElementSetShadowRoot);
 }
@@ -2373,22 +2255,8 @@ void Element::prepare_for_inline_style_change()
         return;
     }
 
-    for (Node* node = this; node; node = node->parent()) {
-        auto* registered_observers = node->registered_observer_list();
-        if (!registered_observers)
-            continue;
-        for (auto const& registered_observer : *registered_observers) {
-            auto const& options = registered_observer->options();
-            if (node != this && !options.subtree)
-                continue;
-            if (!options.attributes.value_or(false))
-                continue;
-            if (options.has_attribute_filter && !options.attribute_filter.contains_slow(HTML::AttributeNames::style))
-                continue;
-            synchronize_style_attribute();
-            return;
-        }
-    }
+    if (RustFFI::rust_dom_attribute_mutation_reaches_an_observer(this, HTML::AttributeNames::style.raw_identity()))
+        synchronize_style_attribute();
 }
 
 bool Element::can_defer_inline_style_attribute_update() const
@@ -2419,7 +2287,14 @@ void Element::did_update_inline_style()
     m_element_core.style_attribute_is_dirty = true;
     // The style attribute is appended when it is next synchronized, but a selector query may skip this subtree before.
     add_to_subtree_name_filter(name_filter_bit(HTML::AttributeNames::style));
-    queue_mutation_record(MutationType::attributes, HTML::AttributeNames::style, {}, old_value, {}, {}, nullptr, nullptr);
+    RustFFI::MutationRecordFacts facts {
+        .name = HTML::AttributeNames::style.raw_identity(),
+        .namespace_uri = 0,
+        .old_value = old_value.has_value() ? old_value->raw_identity() : 0,
+        .record_type = RustFFI::MutationRecordType::Attributes,
+        .old_value_is_null = !old_value.has_value(),
+    };
+    RustFFI::rust_dom_queue_an_attribute_mutation_record(this, &facts);
 
     if (!document().suppresses_attribute_style_invalidation())
         CSS::record_element_declarations_changed(*this, CSS::ElementDeclarationKind::InlineStyle, had_style_attribute, true);
@@ -3918,68 +3793,38 @@ void Element::set_onwebkitfullscreenerror(GC::Ptr<WebIDL::CallbackType> event_ha
     set_event_handler_attribute(HTML::EventNames::webkitfullscreenerror, event_handler);
 }
 
-// https://dom.spec.whatwg.org/#insert-adjacent
-WebIDL::ExceptionOr<GC::Ptr<Node>> Element::insert_adjacent(Utf16View where, GC::Ref<Node> node)
+// The DOMException that libweb_rust's answer `validity` to running insert adjacent with `where` says to throw, if any.
+static WebIDL::ExceptionOr<void> throw_if_not_inserted_adjacent(RustFFI::PreInsertValidity validity, Utf16String const& where)
 {
-    // To insert adjacent, given an element element, string where, and a node node, run the steps associated with the first ASCII case-insensitive match for where:
-    if (where.equals_ignoring_ascii_case(u"beforebegin"sv)) {
-        // -> "beforebegin"
-        // If element’s parent is null, return null.
-        if (!parent())
-            return GC::Ptr<Node> { nullptr };
-
-        // Return the result of pre-inserting node into element’s parent before element.
-        return GC::Ptr<Node> { TRY(parent()->pre_insert(move(node), this)) };
-    }
-
-    if (where.equals_ignoring_ascii_case(u"afterbegin"sv)) {
-        // -> "afterbegin"
-        // Return the result of pre-inserting node into element before element’s first child.
-        return GC::Ptr<Node> { TRY(pre_insert(move(node), first_child())) };
-    }
-
-    if (where.equals_ignoring_ascii_case(u"beforeend"sv)) {
-        // -> "beforeend"
-        // Return the result of pre-inserting node into element before null.
-        return GC::Ptr<Node> { TRY(pre_insert(move(node), nullptr)) };
-    }
-
-    if (where.equals_ignoring_ascii_case(u"afterend"sv)) {
-        // -> "afterend"
-        // If element’s parent is null, return null.
-        if (!parent())
-            return GC::Ptr<Node> { nullptr };
-
-        // Return the result of pre-inserting node into element’s parent before element’s next sibling.
-        return GC::Ptr<Node> { TRY(parent()->pre_insert(move(node), next_sibling())) };
-    }
-
     // -> Otherwise
     // Throw a "SyntaxError" DOMException.
-    return WebIDL::SyntaxError::create(Utf16String::formatted("Unknown position '{}'. Must be one of 'beforebegin', 'afterbegin', 'beforeend' or 'afterend'", where));
+    if (validity == RustFFI::PreInsertValidity::InvalidAdjacentPosition)
+        return WebIDL::SyntaxError::create(Utf16String::formatted("Unknown position '{}'. Must be one of 'beforebegin', 'afterbegin', 'beforeend' or 'afterend'", where));
+    return throw_if_not_valid(validity);
 }
 
 // https://dom.spec.whatwg.org/#dom-element-insertadjacentelement
 WebIDL::ExceptionOr<GC::Ptr<Element>> Element::insert_adjacent_element(Utf16View where, GC::Ref<Element> element)
 {
     // The insertAdjacentElement(where, element) method steps are to return the result of running insert adjacent, give this, where, and element.
-    auto returned_node = TRY(insert_adjacent(where, element));
-    if (!returned_node)
+    // NB: libweb_rust runs insert adjacent, see Rust/src/dom/node_mixins.rs.
+    auto where_string = Utf16String::from_utf16(where);
+    RootedNodeList nodes;
+    bool inserted = false;
+    TRY(throw_if_not_inserted_adjacent(RustFFI::rust_dom_insert_adjacent(this, where_string.raw_identity(), element.ptr(), &nodes.core(), &inserted), where_string));
+    if (!inserted)
         return GC::Ptr<Element> { nullptr };
-    return GC::Ptr<Element> { as<Element>(*returned_node) };
+    return GC::Ptr<Element> { element };
 }
 
 // https://dom.spec.whatwg.org/#dom-element-insertadjacenttext
 WebIDL::ExceptionOr<void> Element::insert_adjacent_text(Utf16View where, Utf16View data)
 {
-    // 1. Let text be a new Text node whose data is data and node document is this’s node document.
-    auto text_data = Utf16String::from_utf16(data);
-    auto text = DOM::Text::create(document(), move(text_data));
-
-    // 2. Run insert adjacent, given this, where, and text.
-    // Spec Note: This method returns nothing because it existed before we had a chance to design it.
-    (void)TRY(insert_adjacent(where, text));
-    return {};
+    // NB: libweb_rust runs the method steps, see Rust/src/dom/node_mixins.rs.
+    auto where_string = Utf16String::from_utf16(where);
+    auto data_string = Utf16String::from_utf16(data);
+    RootedNodeList nodes;
+    return throw_if_not_inserted_adjacent(RustFFI::rust_dom_insert_adjacent_text(this, where_string.raw_identity(), data_string.raw_identity(), &nodes.core()), where_string);
 }
 
 // https://drafts.csswg.org/cssom-view-1/#determine-the-scroll-into-view-position
@@ -6071,7 +5916,7 @@ Element::Directionality Element::parent_directionality() const
 }
 
 // https://dom.spec.whatwg.org/#concept-element-attributes-change-ext
-void Element::attribute_changed(Utf16FlyString const& local_name, Optional<Utf16String> const&, Optional<Utf16String> const& value, Optional<Utf16FlyString> const& namespace_)
+void Element::attribute_changed(Utf16FlyString const& local_name, Optional<Utf16String> const& old_value, Optional<Utf16String> const& value, Optional<Utf16FlyString> const& namespace_)
 {
     // AD-HOC: Everything below requires that there is no namespace, so return early if there is one.
     //         `xml:lang` is the one exception: it is the element's language exactly as a bare `lang`
@@ -6091,14 +5936,11 @@ void Element::attribute_changed(Utf16FlyString const& local_name, Optional<Utf16
     auto value_or_empty = value.has_value() ? value->utf16_view() : u""sv;
 
     if (local_name == HTML::AttributeNames::id) {
-        // StyleEngine keys local features by interned atom, so capture the old side before the
-        // element's own copy is replaced.
-        auto old_id = m_element_core.id;
-
-        if (value_or_empty.is_empty())
-            m_element_core.id = {};
-        else
-            m_element_core.id = Utf16FlyString::from_utf16(value_or_empty);
+        // NB: libweb_rust has already kept the element's new ID, see Rust/src/dom/attributes.rs, so the old one is
+        //     worked out from the old value.
+        Optional<Utf16FlyString> old_id;
+        if (old_value.has_value() && !old_value->is_empty())
+            old_id = Utf16FlyString::from_utf16(old_value->utf16_view());
 
         // Setting the id an element already has moves nothing that is keyed by it.
         if (m_element_core.id != old_id) {
@@ -6875,45 +6717,6 @@ bool Element::is_potentially_render_blocking()
     return false;
 }
 
-FlatPtr web_dom_element_local_name(Element const* element)
-{
-    return element->local_name().raw_identity();
-}
-
-FlatPtr web_dom_element_get_attribute_ns(Element const* element, FlatPtr namespace_, FlatPtr name)
-{
-    Optional<Utf16FlyString> namespace_name;
-    if (namespace_ != 0)
-        namespace_name = Utf16FlyString::from_raw(namespace_);
-    auto attribute = element->get_attribute_ns(namespace_name, Utf16FlyString::from_raw(name));
-    return attribute.has_value() ? attribute.release_value().into_raw() : 0;
-}
-
-void web_dom_element_set_attribute_value(Element* element, FlatPtr name, FlatPtr value)
-{
-    element->set_attribute_value(Utf16FlyString::from_raw(name), Utf16String::adopt_raw(value));
-}
-
-void web_dom_element_remove_attribute(Element* element, FlatPtr name)
-{
-    element->remove_attribute(Utf16FlyString::from_raw(name));
-}
-
-void web_dom_element_for_each_attribute(Element const* element, void* callback, void (*on_attribute)(void*, FlatPtr name, FlatPtr value))
-{
-    element->for_each_attribute([&](Utf16FlyString const& name, Utf16String const& value) {
-        on_attribute(callback, name.raw_identity(), value.raw_identity());
-    });
-}
-
-void web_dom_element_attribute(Element* element, ReadonlyBytes name, void* value, void (*on_value)(void*, FlatPtr))
-{
-    auto attribute = element->attribute(Utf16FlyString::from_utf8(StringView { name }));
-    if (!attribute.has_value())
-        return;
-    on_value(value, attribute.release_value().into_raw());
-}
-
 }
 
 namespace Web::Bindings {
@@ -7156,18 +6959,6 @@ WebIDL::ExceptionOr<void> set_attribute_ns(DOM::Element& element, Optional<Utf16
         value));
     element.set_attribute_ns(extracted_qualified_name, verified_value);
     return {};
-}
-
-}
-
-namespace Web::DOM {
-
-extern "C" bool web_dom_is_valid_attribute_local_name(FlatPtr name);
-
-bool web_dom_is_valid_attribute_local_name(FlatPtr name)
-{
-    auto string = Utf16String::from_raw(name);
-    return is_valid_attribute_local_name(string.utf16_view());
 }
 
 }

@@ -54,6 +54,7 @@
 #include <LibWeb/DOM/Node.h>
 #include <LibWeb/DOM/NodeIdentity.h>
 #include <LibWeb/DOM/NodeIterator.h>
+#include <LibWeb/DOM/ParentNode.h>
 #include <LibWeb/DOM/ProcessingInstruction.h>
 #include <LibWeb/DOM/Range.h>
 #include <LibWeb/DOM/RootedNodeList.h>
@@ -286,25 +287,27 @@ CSS::UserSelect used_user_select_for_element(Element const& element, UsedUserSel
     return CSS::UserSelect::Text;
 }
 
-Node::RareData::~RareData() = default;
+Node::RareData::~RareData()
+{
+    RustFFI::rust_dom_registered_observer_list_destroy(&registered_observer_list);
+}
 
+// NB: libweb_rust traces the registered observer list, see Rust/src/dom/mutation_observers.rs.
 void Node::RareData::visit_edges(Cell::Visitor& visitor)
 {
     visitor.visit(child_nodes);
     visitor.visit(children);
-    if (registered_observer_list)
-        visitor.visit(*registered_observer_list);
 }
 
 size_t Node::RareData::external_memory_size() const
 {
-    if (!registered_observer_list)
-        return 0;
-    return JS::vector_external_memory_size(*registered_observer_list);
+    return static_cast<size_t>(registered_observer_list.capacity) * sizeof(RustFFI::RegisteredObserver);
 }
 
 OwnPtr<Node::RareData> Node::create_rare_data() const
 {
+    // NB: libweb_rust reads the registered observer list where the rare data keeps it.
+    static_assert(offsetof(RareData, registered_observer_list) == RustFFI::RARE_DATA_REGISTERED_OBSERVER_LIST_OFFSET);
     return make<RareData>();
 }
 
@@ -413,57 +416,21 @@ Utf16String Node::descendant_text_content() const
 // https://dom.spec.whatwg.org/#dom-node-textcontent
 Optional<Utf16String> Node::text_content() const
 {
-    // The textContent getter steps are to return the following, switching on the interface this implements:
-
-    // If DocumentFragment or Element, return the descendant text content of this.
-    if (is<DocumentFragment>(this) || is<Element>(this))
-        return descendant_text_content();
-
-    // If CharacterData, return this’s data.
-    if (auto const* character_data = as_if<CharacterData>(*this))
-        return character_data->data();
-
-    // If Attr node, return this's value.
-    if (auto const* attribute = as_if<Attr>(*this))
-        return attribute->value();
-
-    // Otherwise, return null
+    // NB: libweb_rust runs the getter steps, see Rust/src/dom/node_interface.rs.
+    if (auto raw = RustFFI::rust_dom_text_content(this))
+        return Utf16String::adopt_raw(raw);
     return {};
 }
 
 // https://dom.spec.whatwg.org/#ref-for-dom-node-textcontent%E2%91%A0
 WebIDL::ExceptionOr<void> Node::set_text_content(Optional<Utf16String> const& maybe_content)
 {
-    // The textContent setter steps are to, if the given value is null, act as if it was the empty string instead,
-    // and then do as described below, switching on the interface this implements:
-    auto content = maybe_content.has_value() ? maybe_content->utf16_view() : u""sv;
-
-    // If DocumentFragment or Element, string replace all with the given value within this.
-    if (is<DocumentFragment>(this) || is<Element>(this)) {
-        // OPTIMIZATION: Replacing nothing with nothing is a no-op. Avoid all invalidation in this case.
-        if (!first_child() && content.is_empty()) {
-            return {};
-        }
-        string_replace_all(content);
-    }
-
-    // If CharacterData, replace data with node this, offset 0, count this’s length, and data the given value.
-    else if (auto* character_data = as_if<CharacterData>(*this)) {
-        TRY(character_data->replace_data(0, character_data->length_in_utf16_code_units(), content));
-    }
-
-    // If Attr, set an existing attribute value with this and the given value.
-    else if (auto* attribute = as_if<Attr>(*this)) {
-        TRY(attribute->set_value(content));
-    }
-
-    // Otherwise, do nothing.
-
-    // NB: Each child that left or arrived with a box marked the layout tree build for it, and new data marked its text
-    //     box. A mark on the node itself would have the build replace its box, which a box that lays out alone does not
-    //     survive: the whole document would lay out again.
-
-    bump_dom_tree_version();
+    // NB: libweb_rust runs the setter steps, see Rust/src/dom/node_interface.rs, with the nodes that replacing all
+    //     collects rooted by the list. Setting the value of an Attr node can throw.
+    RootedNodeList nodes;
+    TrustedTypesScope scope;
+    if (!RustFFI::rust_dom_set_text_content(this, maybe_content.has_value() ? maybe_content->raw_identity() : 0, &nodes.core(), &scope))
+        return scope.exception.release_value();
     return {};
 }
 
@@ -511,38 +478,20 @@ WebIDL::ExceptionOr<void> Node::normalize()
 // https://dom.spec.whatwg.org/#dom-node-nodevalue
 Optional<Utf16String> Node::node_value() const
 {
-    // The nodeValue getter steps are to return the following, switching on the interface this implements:
-
-    // If Attr, return this’s value.
-    if (auto* attr = as_if<Attr>(this)) {
-        return attr->value();
-    }
-
-    // If CharacterData, return this’s data.
-    if (auto* character_data = as_if<CharacterData>(this)) {
-        return character_data->data();
-    }
-
-    // Otherwise, return null.
+    // NB: libweb_rust runs the getter steps, see Rust/src/dom/node_interface.rs.
+    if (auto raw = RustFFI::rust_dom_node_value(this))
+        return Utf16String::adopt_raw(raw);
     return {};
 }
 
 // https://dom.spec.whatwg.org/#ref-for-dom-node-nodevalue%E2%91%A0
 WebIDL::ExceptionOr<void> Node::set_node_value(Optional<Utf16String> const& maybe_value)
 {
-    // The nodeValue setter steps are to, if the given value is null, act as if it was the empty string instead,
-    // and then do as described below, switching on the interface this implements:
-    auto value = maybe_value.has_value() ? maybe_value->utf16_view() : u""sv;
-
-    // If Attr, set an existing attribute value with this and the given value.
-    if (auto* attr = as_if<Attr>(this)) {
-        TRY(attr->set_value(value));
-    } else if (auto* character_data = as_if<CharacterData>(this)) {
-        // If CharacterData, replace data with node this, offset 0, count this’s length, and data the given value.
-        character_data->set_data(value);
-    }
-
-    // Otherwise, do nothing.
+    // NB: libweb_rust runs the setter steps, see Rust/src/dom/node_interface.rs. Setting the value of an Attr node can
+    //     throw.
+    TrustedTypesScope scope;
+    if (!RustFFI::rust_dom_set_node_value(this, maybe_value.has_value() ? maybe_value->raw_identity() : 0, &scope))
+        return scope.exception.release_value();
     return {};
 }
 
@@ -579,29 +528,6 @@ Node& Node::shadow_including_root()
     return const_cast<Node&>(*RustFFI::rust_dom_shadow_including_root(this));
 }
 
-// https://dom.spec.whatwg.org/#concept-closed-shadow-hidden
-bool Node::is_closed_shadow_hidden_from(Node const& b) const
-{
-    // A node A is closed-shadow-hidden from a node B if all of the following conditions are true:
-    auto const& a_root = root();
-
-    // - A’s root is a shadow root.
-    if (!a_root.is_shadow_root())
-        return false;
-
-    // - A’s root is not a shadow-including inclusive ancestor of B.
-    if (a_root.is_shadow_including_inclusive_ancestor_of(b))
-        return false;
-
-    // - A’s root is a shadow root whose mode is "closed" or A’s root’s host is closed-shadow-hidden from B.
-    if (a_root.is_shadow_root() && static_cast<ShadowRoot const&>(a_root).mode() == ShadowRootMode::Closed)
-        return true;
-    if (a_root.is_document_fragment() && static_cast<DocumentFragment const&>(a_root).host()->is_closed_shadow_hidden_from(b))
-        return true;
-
-    return false;
-}
-
 bool Node::is_tracked_by_style_engine() const
 {
     return is_connected() && document().style_engine_tracks_tree();
@@ -616,7 +542,7 @@ bool Node::is_browsing_context_connected() const
 }
 
 // The exception libweb_rust's validity checks (see Rust/src/dom/pre_insert.rs) say to throw.
-static WebIDL::ExceptionOr<void> throw_if_not_valid(RustFFI::PreInsertValidity validity)
+WebIDL::ExceptionOr<void> throw_if_not_valid(RustFFI::PreInsertValidity validity)
 {
     // FIXME: The "Invalid node type for insertion" messages could be more descriptive.
     switch (validity) {
@@ -630,8 +556,24 @@ static WebIDL::ExceptionOr<void> throw_if_not_valid(RustFFI::PreInsertValidity v
         return WebIDL::NotFoundError::create("This node is not the parent of the given child"_utf16);
     case RustFFI::PreInsertValidity::InvalidNodeType:
         return WebIDL::HierarchyRequestError::create("Invalid node type for insertion"_utf16);
+    case RustFFI::PreInsertValidity::InvalidAdjacentPosition:
+        return WebIDL::SyntaxError::create("Unknown position. Must be one of 'beforebegin', 'afterbegin', 'beforeend' or 'afterend'"_utf16);
     }
     VERIFY_NOT_REACHED();
+}
+
+WebIDL::ExceptionOr<void> Node::insert_nodes_or_strings(RustFFI::NodesOrStringsMethod method, ReadonlySpan<Variant<GC::Ref<Node>, Utf16String>> nodes)
+{
+    // NB: The nodes and strings stay alive and rooted in `nodes`, which the bindings hold, for as long as the call.
+    Vector<RustFFI::NodeOrString, 8> arguments;
+    arguments.ensure_capacity(nodes.size());
+    for (auto const& node_or_string : nodes) {
+        node_or_string.visit(
+            [&](GC::Ref<Node> const& node) { arguments.unchecked_append({ RustFFI::NodeOrStringKind::Node, bit_cast<size_t>(node.ptr()) }); },
+            [&](Utf16String const& string) { arguments.unchecked_append({ RustFFI::NodeOrStringKind::String, string.raw_identity() }); });
+    }
+    RootedNodeList list;
+    return throw_if_not_valid(RustFFI::rust_dom_insert_nodes_or_strings(this, method, arguments.data(), arguments.size(), &list.core()));
 }
 
 // https://dom.spec.whatwg.org/#concept-node-ensure-pre-insertion-validity
@@ -644,46 +586,10 @@ WebIDL::ExceptionOr<void> Node::ensure_pre_insertion_validity(GC::Ref<Node> node
 // https://dom.spec.whatwg.org/#concept-node-insert
 void Node::insert_before(GC::Ref<Node> node, GC::Ptr<Node> child, bool suppress_observers)
 {
-    // 1. Let nodes be node’s children, if node is a DocumentFragment node; otherwise « node ».
-    // NB: The nodes are rooted in this frame for libweb_rust, which runs the algorithm, see Rust/src/dom/insert.rs, and
+    // NB: libweb_rust runs the algorithm, see Rust/src/dom/insert.rs, with the nodes of step 1 rooted by the list, and
     //     calls RustDOMHooks for the steps whose state C++ keeps.
-    if (is<DocumentFragment>(*node)) {
-        auto fragment_children = node->children_as_vector();
-        RustFFI::rust_dom_insert(this, node.ptr(), fragment_children.span(), child.ptr(), suppress_observers);
-        return;
-    }
-    // OPTIMIZATION: A single node needs no vector.
-    RustFFI::rust_dom_insert(this, node.ptr(), { &node, 1 }, child.ptr(), suppress_observers);
-}
-
-// https://dom.spec.whatwg.org/#concept-node-insert
-static void run_post_connection_steps(ReadonlySpan<GC::Ref<Node>> nodes)
-{
-    // 10. Let staticNodeList be a list of nodes, initially « ».
-    // NOTE: We collect all nodes before calling the post-connection steps on any one of them, instead of calling the
-    //       post-connection steps while we’re traversing the node tree. This is because the post-connection steps can
-    //       modify the tree’s structure, making live traversal unsafe, possibly leading to the post-connection steps
-    //       being called multiple times on the same node.
-    GC::RootVector<GC::Ref<Node>, 1> static_node_list;
-
-    // 11. For each node of nodes, in tree order:
-    for (auto& node : nodes) {
-        // 1. For each shadow-including inclusive descendant inclusiveDescendant of node, in shadow-including tree
-        //    order: append inclusiveDescendant to staticNodeList.
-        // OPTIMIZATION: The post-connection steps of a node whose class has none do nothing, so only nodes with some
-        //               are collected.
-        node->for_each_shadow_including_inclusive_descendant([&static_node_list](Node& inclusive_descendant) {
-            if (inclusive_descendant.has_post_connection_steps())
-                static_node_list.append(inclusive_descendant);
-            return TraversalDecision::Continue;
-        });
-    }
-
-    // 12. For each node of staticNodeList: if node is connected, then run the post-connection steps with node.
-    for (auto& node : static_node_list) {
-        if (node->is_connected())
-            node->post_connection();
-    }
+    RootedNodeList nodes;
+    RustFFI::rust_dom_insert(this, node.ptr(), &nodes.core(), child.ptr(), suppress_observers);
 }
 
 // https://dom.spec.whatwg.org/#concept-node-insert
@@ -698,15 +604,10 @@ void Node::parser_insert_before(GC::Ref<Node> node, GC::Ptr<Node> child)
 // https://dom.spec.whatwg.org/#concept-node-pre-insert
 WebIDL::ExceptionOr<GC::Ref<Node>> Node::pre_insert(GC::Ref<Node> node, GC::Ptr<Node> child)
 {
-    // NB: libweb_rust runs the algorithm, see Rust/src/dom/pre_insert.rs, with the nodes that step 1 of inserting
-    //     collects rooted in this frame.
-    if (is<DocumentFragment>(*node)) {
-        auto fragment_children = node->children_as_vector();
-        TRY(throw_if_not_valid(RustFFI::rust_dom_pre_insert(this, node.ptr(), fragment_children.span(), child.ptr())));
-        return node;
-    }
-    // OPTIMIZATION: A single node needs no vector.
-    TRY(throw_if_not_valid(RustFFI::rust_dom_pre_insert(this, node.ptr(), { &node, 1 }, child.ptr())));
+    // NB: libweb_rust runs the algorithm, see Rust/src/dom/pre_insert.rs, with the nodes of step 1 of inserting rooted by
+    //     the list.
+    RootedNodeList nodes;
+    TRY(throw_if_not_valid(RustFFI::rust_dom_pre_insert(this, node.ptr(), &nodes.core(), child.ptr())));
     return node;
 }
 
@@ -876,64 +777,6 @@ static GC::Ptr<Node> old_flat_tree_parent_for_focus_within(Node& node, Node& par
     return parent;
 }
 
-// https://dom.spec.whatwg.org/#add-transient-registered-observers
-void Node::add_transient_registered_observers(Node& parent)
-{
-    // 1. For each inclusive ancestor inclusiveAncestor of parent, and then for each registered of inclusiveAncestor’s
-    //    registered observer list:
-    for (auto* inclusive_ancestor = &parent; inclusive_ancestor; inclusive_ancestor = inclusive_ancestor->parent()) {
-        auto* registered_observer_list = inclusive_ancestor->registered_observer_list();
-        if (!registered_observer_list)
-            continue;
-        for (auto& registered : *registered_observer_list) {
-            // 1. If registered’s options["subtree"] is false, then continue.
-            if (!registered->options().subtree)
-                continue;
-
-            // 2. Let observer be registered’s observer.
-            auto observer = registered->observer();
-
-            // 3. Let source be registered’s source if registered is a transient registered observer; otherwise
-            //    registered.
-            GC::Ref<RegisteredObserver> source = registered;
-            if (auto* transient = as_if<TransientRegisteredObserver>(*registered))
-                source = transient->source();
-
-            // 4. If node’s registered observer list contains a transient registered observer whose source is source,
-            //    then continue.
-            if (auto const* node_registered_observer_list = this->registered_observer_list()) {
-                auto contains_transient_with_source = any_of(*node_registered_observer_list, [&source](auto const& node_registered) {
-                    auto const* transient = as_if<TransientRegisteredObserver>(*node_registered);
-                    return transient && transient->source() == source;
-                });
-                if (contains_transient_with_source)
-                    continue;
-            }
-
-            // 5. Append a new transient registered observer whose observer is observer, options is source’s options,
-            //    and source is source to node’s registered observer list.
-            add_registered_observer(TransientRegisteredObserver::create(observer, source->options(), source));
-
-            // 6. Append a weak reference to node to observer’s transient node set.
-            observer->append_to_transient_node_set({}, *this);
-
-            // 7. Append observer to the surrounding agent’s pending mutation observers.
-            auto& surrounding_agent = HTML::relevant_similar_origin_window_agent(*this);
-            if (!surrounding_agent.pending_mutation_observers.contains_slow(observer))
-                surrounding_agent.pending_mutation_observers.append(observer);
-
-            // 8. Queue a mutation observer microtask.
-            queue_mutation_observer_microtask(surrounding_agent);
-        }
-    }
-}
-
-void Node::queue_tree_mutation_record_for_removal(Node& parent, GC::Ptr<Node> old_previous_sibling, GC::Ptr<Node> old_next_sibling)
-{
-    GC::Ref<Node> removed_node = *this;
-    parent.queue_tree_mutation_record({}, { &removed_node, 1 }, old_previous_sibling.ptr(), old_next_sibling.ptr());
-}
-
 // https://dom.spec.whatwg.org/#concept-node-remove
 void Node::remove(bool suppress_observers)
 {
@@ -945,14 +788,9 @@ void Node::remove(bool suppress_observers)
 // https://dom.spec.whatwg.org/#concept-node-replace
 WebIDL::ExceptionOr<GC::Ref<Node>> Node::replace_child(GC::Ref<Node> node, GC::Ref<Node> child)
 {
-    // NB: libweb_rust runs the algorithm, see Rust/src/dom/replace.rs, with the nodes of step 8 rooted in this frame.
-    if (is<DocumentFragment>(*node)) {
-        auto fragment_children = node->children_as_vector();
-        TRY(throw_if_not_valid(RustFFI::rust_dom_replace(this, node.ptr(), fragment_children.span(), child.ptr())));
-        return child;
-    }
-    // OPTIMIZATION: A single node needs no vector.
-    TRY(throw_if_not_valid(RustFFI::rust_dom_replace(this, node.ptr(), { &node, 1 }, child.ptr())));
+    // NB: libweb_rust runs the algorithm, see Rust/src/dom/replace.rs, with the nodes of step 8 rooted by the list.
+    RootedNodeList nodes;
+    TRY(throw_if_not_valid(RustFFI::rust_dom_replace(this, node.ptr(), &nodes.core(), child.ptr())));
     return child;
 }
 
@@ -989,7 +827,7 @@ WebIDL::ExceptionOr<GC::Ref<Node>> Node::clone_node(GC::Ptr<Document> document, 
 }
 
 // The C++ state of moving a node, which libweb_rust's move algorithm (see Rust/src/dom/move_node.rs) hands to each of
-// its callbacks. It lives in the frame of Node::move_node(), below the Rust code, so the nodes it holds stay alive and
+// its callbacks. It lives in the frame of ParentNode::move_before(), below the Rust code, so the nodes it holds stay alive and
 // in place for as long as the move takes.
 struct MoveScope {
     struct PreviousReadWriteState {
@@ -1014,12 +852,13 @@ struct MoveScope {
     bool holds_a_propagating_state_source { false };
 };
 
-// https://dom.spec.whatwg.org/#move
-WebIDL::ExceptionOr<void> Node::move_node(Node& new_parent, Node* child)
+// https://dom.spec.whatwg.org/#dom-parentnode-movebefore
+// NB: Defined here, next to the MoveScope it makes.
+WebIDL::ExceptionOr<void> ParentNode::move_before(GC::Ref<Node> node, GC::Ptr<Node> child)
 {
-    // NB: libweb_rust runs the algorithm, see Rust/src/dom/move_node.rs, and says which exception to throw.
+    // NB: libweb_rust runs the method steps, see Rust/src/dom/move_node.rs, and says which exception to throw.
     MoveScope scope;
-    switch (RustFFI::rust_dom_move(this, &new_parent, child, &scope)) {
+    switch (RustFFI::rust_dom_move_before(this, node.ptr(), child.ptr(), &scope)) {
     case RustFFI::MoveValidity::Valid:
         return {};
     case RustFFI::MoveValidity::NotInTheSameShadowIncludingRoot:
@@ -1079,24 +918,11 @@ void Node::begin_move(MoveScope& scope, Node& old_parent, Node& old_parent_root,
             return TraversalDecision::Continue;
         });
     }
-
-    old_parent.prepare_to_unlink_child(*this);
-}
-
-// https://dom.spec.whatwg.org/#move
-void Node::after_move_unlink(Node& old_parent)
-{
-    // NB: libweb_rust runs steps 14 to 16 before this, see Rust/src/dom/move_node.rs.
-
-    // 17. Add transient registered observers given node and oldParent.
-    add_transient_registered_observers(old_parent);
 }
 
 // https://dom.spec.whatwg.org/#move
 void Node::after_move_link(MoveScope& scope, Node& old_parent, Node& old_parent_root, Node& new_parent)
 {
-    new_parent.account_for_linked_child(*this);
-
     CSS::record_node_moved_in_dom_order(*this, old_parent);
     if (auto* moved_element = as_if<Element>(*this)) {
         CSS::record_element_moved(*moved_element, scope.moved_from_parent.ptr(), scope.moved_from_previous.ptr(), scope.moved_from_next.ptr(), scope.moved_from_slot.ptr());
@@ -1129,19 +955,12 @@ void Node::after_move_link(MoveScope& scope, Node& old_parent, Node& old_parent_
 }
 
 // https://dom.spec.whatwg.org/#move
-void Node::end_move(MoveScope& scope, Node& old_parent, Node& new_parent, GC::Ptr<Node> old_previous_sibling, GC::Ptr<Node> old_next_sibling, GC::Ptr<Node> new_previous_sibling, GC::Ptr<Node> child)
+void Node::end_move(MoveScope& scope, Node& old_parent, Node& new_parent, GC::Ptr<Node> old_previous_sibling)
 {
     for (auto const& state : scope.previous_read_write_states)
         CSS::Invalidation::invalidate_style_after_read_write_state_change(*state.element, state.value);
     if (!scope.previous_read_write_states.is_empty())
         CSS::Invalidation::invalidate_style_after_focused_element_keyboard_input_change(document());
-
-    // 26. Queue a tree mutation record for oldParent with « », « node », oldPreviousSibling, and oldNextSibling.
-    GC::Ref<Node> moved_node = *this;
-    old_parent.queue_tree_mutation_record({}, { &moved_node, 1 }, old_previous_sibling.ptr(), old_next_sibling.ptr());
-
-    // 27. Queue a tree mutation record for newParent with « node », « », newPreviousSibling, and child.
-    new_parent.queue_tree_mutation_record({ &moved_node, 1 }, {}, new_previous_sibling.ptr(), child.ptr());
 
     // NB: A move runs no children changed steps, which is where an <html> element publishes which child is the body,
     //     and where a media element keeps its resource selection pointer in place and resumes a selection that waits
@@ -1931,80 +1750,16 @@ void Node::remove_all_children(bool suppress_observers)
 // https://dom.spec.whatwg.org/#dom-node-comparedocumentposition
 u16 Node::compare_document_position(GC::Ptr<Node> other)
 {
-    // 1. If this is other, then return zero.
-    if (this == other.ptr())
-        return DOCUMENT_POSITION_EQUAL;
-
-    // 2. Let node1 be other and node2 be this.
-    Node* node1 = other.ptr();
-    Node* node2 = this;
-
-    // 3. Let attr1 and attr2 be null.
-    Attr* attr1 = nullptr;
-    Attr* attr2 = nullptr;
-
-    // 4. If node1 is an attribute, then set attr1 to node1 and node1 to attr1’s element.
-    if (is<Attr>(node1)) {
-        attr1 = as<Attr>(node1);
-        node1 = attr1->owner_element();
-    }
-
-    // 5. If node2 is an attribute, then:
-    if (is<Attr>(node2)) {
-        // 1. Set attr2 to node2 and node2 to attr2’s element.
-        attr2 = as<Attr>(node2);
-        node2 = attr2->owner_element();
-
-        // 2. If attr1 and node1 are non-null, and node2 is node1, then:
-        if (attr1 && node1 && node2 == node1) {
-            // 1. For each attr of node2’s attribute list:
-            auto const& element = as<Element>(*node2);
-            for (size_t i = 0; i < element.attribute_list_size(); ++i) {
-                auto const* attr = element.attributes()->item(i).ptr();
-
-                // 1. If attr equals attr1, then return the result of adding DOCUMENT_POSITION_IMPLEMENTATION_SPECIFIC
-                //    and DOCUMENT_POSITION_PRECEDING.
-                if (attr == attr1)
-                    return DOCUMENT_POSITION_IMPLEMENTATION_SPECIFIC | DOCUMENT_POSITION_PRECEDING;
-
-                // 2. If attr equals attr2, then return the result of adding DOCUMENT_POSITION_IMPLEMENTATION_SPECIFIC
-                //    and DOCUMENT_POSITION_FOLLOWING.
-                if (attr == attr2)
-                    return DOCUMENT_POSITION_IMPLEMENTATION_SPECIFIC | DOCUMENT_POSITION_FOLLOWING;
-            }
-        }
-    }
-
-    // 6. If node1 or node2 is null, or node1’s root is not node2’s root, then return the result of adding
-    // DOCUMENT_POSITION_DISCONNECTED, DOCUMENT_POSITION_IMPLEMENTATION_SPECIFIC, and either DOCUMENT_POSITION_PRECEDING or DOCUMENT_POSITION_FOLLOWING, with the constraint that this is to be consistent, together.
-    if (node1 == nullptr || node2 == nullptr)
-        return DOCUMENT_POSITION_DISCONNECTED | DOCUMENT_POSITION_IMPLEMENTATION_SPECIFIC | (node1 > node2 ? DOCUMENT_POSITION_PRECEDING : DOCUMENT_POSITION_FOLLOWING);
-
-    // NB: libweb_rust runs the rest of step 6 and steps 7 to 10, see Rust/src/dom/queries.rs.
-    return RustFFI::rust_dom_compare_tree_positions(node1, node2, attr1 != nullptr, attr2 != nullptr);
-}
-
-// https://dom.spec.whatwg.org/#concept-tree-host-including-inclusive-ancestor
-bool Node::is_host_including_inclusive_ancestor_of(Node const& other) const
-{
-    // An object A is a host-including inclusive ancestor of an object B,
-    // if either A is an inclusive ancestor of B,
-    if (is_inclusive_ancestor_of(other))
-        return true;
-
-    // or if B’s root has a non-null host and A is a host-including inclusive ancestor of B’s root’s host
-    if (auto const* fragment = as_if<DocumentFragment>(other.root()); fragment && fragment->host())
-        return is_host_including_inclusive_ancestor_of(*fragment->host());
-    return false;
+    // NB: libweb_rust runs the method steps, see Rust/src/dom/queries.rs.
+    VERIFY(other);
+    return RustFFI::rust_dom_compare_document_position(this, other.ptr());
 }
 
 // https://dom.spec.whatwg.org/#dom-node-ownerdocument
 GC::Ptr<Document> Node::owner_document() const
 {
-    // The ownerDocument getter steps are to return null, if this is a document; otherwise this’s node document.
-    if (is_document())
-        return nullptr;
-    return m_core.document;
+    // NB: libweb_rust runs the getter steps, see Rust/src/dom/node_interface.rs.
+    return static_cast<Document*>(const_cast<Node*>(RustFFI::rust_dom_owner_document(this)));
 }
 
 // This function tells us whether a node is interesting enough to show up
@@ -2181,58 +1936,31 @@ bool Node::is_shadow_including_inclusive_ancestor_of(Node const& other) const
 // https://dom.spec.whatwg.org/#concept-node-replace-all
 void Node::replace_all(GC::Ptr<Node> node)
 {
-    // NB: libweb_rust runs the algorithm, see Rust/src/dom/replace.rs, with the lists of steps 1 to 4 rooted in this
-    //     frame.
-    // 1. Let removedNodes be parent’s children.
-    auto removed_nodes = children_as_vector();
-
-    // 2. Let addedNodes be the empty set.
-    // 3. If node is a DocumentFragment node, then set addedNodes to node’s children.
-    // 4. Otherwise, if node is non-null, set addedNodes to « node ».
-    if (node && is<DocumentFragment>(*node)) {
-        auto added_nodes = node->children_as_vector();
-        RustFFI::rust_dom_replace_all(this, node.ptr(), added_nodes.span(), removed_nodes.span());
-        return;
-    }
-    if (!node) {
-        RustFFI::rust_dom_replace_all(this, nullptr, {}, removed_nodes.span());
-        return;
-    }
-    // OPTIMIZATION: A single node needs no vector.
-    GC::Ref<Node> added_node = *node;
-    RustFFI::rust_dom_replace_all(this, node.ptr(), { &added_node, 1 }, removed_nodes.span());
+    // NB: libweb_rust runs the algorithm, see Rust/src/dom/replace.rs, with the lists of steps 1 to 4 rooted by the list.
+    RootedNodeList nodes;
+    RustFFI::rust_dom_replace_all(this, node.ptr(), &nodes.core());
 }
 
 // Replaces all of this node's children with `added_nodes`, which have no parent and are no DocumentFragment, as
 // replacing all with a DocumentFragment that holds them would, without making one no one can observe.
 void Node::replace_all(GC::RootVector<GC::Ref<Node>> added_nodes)
 {
-    auto removed_nodes = children_as_vector();
-    RustFFI::rust_dom_replace_all(this, nullptr, added_nodes.span(), removed_nodes.span());
+    RootedNodeList removed_nodes;
+    RustFFI::rust_dom_replace_all_with_nodes(this, added_nodes.span(), &removed_nodes.core());
 }
 
 void Node::string_replace_all(Utf16View string)
 {
-    GC::Ptr<Node> node;
-
-    if (!string.is_empty())
-        node = Text::create(document(), Utf16String::from_utf16(string));
-
-    replace_all(node);
+    string_replace_all(Utf16String::from_utf16(string));
 }
 
 // https://dom.spec.whatwg.org/#string-replace-all
 void Node::string_replace_all(Utf16String string)
 {
-    // 1. Let node be null.
-    GC::Ptr<Node> node;
-
-    // 2. If string is not the empty string, then set node to a new Text node whose data is string and node document is parent’s node document.
-    if (!string.is_empty())
-        node = Text::create(document(), move(string));
-
-    // 3. Replace all with node within parent.
-    replace_all(node);
+    // NB: libweb_rust runs the algorithm, see Rust/src/dom/node_interface.rs, with the nodes that replacing all collects
+    //     rooted by the list.
+    RootedNodeList nodes;
+    RustFFI::rust_dom_string_replace_all(this, string.raw_identity(), &nodes.core());
 }
 
 // https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#fragment-serializing-algorithm-steps
@@ -2315,21 +2043,8 @@ bool Node::is_equal_node(GC::Ptr<Node const> other_node) const
     if (!other_node)
         return false;
 
-    // NB: libweb_rust runs the algorithm, see Rust/src/dom/queries.rs, and asks attr_state_equals() below of Attr
-    //     nodes, whose state it does not read.
+    // NB: libweb_rust runs the algorithm, see Rust/src/dom/queries.rs.
     return RustFFI::rust_dom_is_equal_node(this, other_node.ptr());
-}
-
-// The part of "equals" for the state of the Attr nodes `a` and `b`.
-// https://dom.spec.whatwg.org/#concept-node-equals
-static bool attr_state_equals(Node* a, Node* b)
-{
-    // Its namespace, local name, and value.
-    auto& this_attr = as<Attr>(*a);
-    auto& other_attr = as<Attr>(*b);
-    return this_attr.namespace_uri() == other_attr.namespace_uri()
-        && this_attr.local_name() == other_attr.local_name()
-        && this_attr.value() == other_attr.value();
 }
 
 Vector<Utf16FlyString> Node::get_in_scope_prefixes() const
@@ -2418,23 +2133,11 @@ static Optional<Utf16String> located_namespace(RustFFI::LocatedNamespace located
 // https://dom.spec.whatwg.org/#locate-a-namespace
 Optional<Utf16String> Node::locate_a_namespace(Optional<Utf16View> prefix) const
 {
-    // To locate a namespace for a node using prefix, switch on the interface node implements:
-    Node const* node = this;
-
-    // Attr
-    if (auto const* attribute = as_if<Attr>(*this)) {
-        // 1. If its element is null, then return null.
-        // 2. Return the result of running locate a namespace on its element using prefix.
-        node = attribute->owner_element();
-        if (!node)
-            return {};
-    }
-
-    // NB: libweb_rust runs the algorithm for the other interfaces, see Rust/src/dom/queries.rs.
+    // NB: libweb_rust runs the algorithm, see Rust/src/dom/queries.rs.
     Optional<Utf16String> prefix_string;
     if (prefix.has_value())
         prefix_string = Utf16String::from_utf16(*prefix);
-    return located_namespace(RustFFI::rust_dom_locate_a_namespace(node, prefix_string.has_value() ? prefix_string->raw_identity() : 0, !prefix_string.has_value()));
+    return located_namespace(RustFFI::rust_dom_locate_a_namespace(this, prefix_string.has_value() ? prefix_string->raw_identity() : 0, !prefix_string.has_value()));
 }
 
 // https://dom.spec.whatwg.org/#dom-node-lookupnamespaceuri
@@ -2469,20 +2172,9 @@ Optional<Utf16String> Node::lookup_prefix(Optional<Utf16View> namespace_) const
     if (!namespace_.has_value() || namespace_->is_empty())
         return {};
 
-    // 2. Switch on the interface this implements:
-    Node const* node = this;
-
-    // Attr
-    if (auto const* attribute = as_if<Attr>(*this)) {
-        // Return the result of locating a namespace prefix for its element, if its element is non-null; otherwise null.
-        node = attribute->owner_element();
-        if (!node)
-            return {};
-    }
-
-    // NB: libweb_rust runs the algorithm for the other interfaces, see Rust/src/dom/queries.rs.
+    // NB: libweb_rust runs step 2, see Rust/src/dom/queries.rs.
     auto namespace_string = Utf16String::from_utf16(*namespace_);
-    return located_namespace(RustFFI::rust_dom_lookup_prefix(node, namespace_string.raw_identity()));
+    return located_namespace(RustFFI::rust_dom_lookup_prefix(this, namespace_string.raw_identity()));
 }
 
 // https://dom.spec.whatwg.org/#dom-node-isdefaultnamespace
@@ -2527,12 +2219,8 @@ bool Node::in_a_document_tree() const
 // https://dom.spec.whatwg.org/#dom-node-getrootnode
 GC::Ref<Node> Node::get_root_node(RootNodeComposed composed)
 {
-    // The getRootNode(options) method steps are to return this’s shadow-including root if options["composed"] is true;
-    if (composed == RootNodeComposed::Yes)
-        return shadow_including_root();
-
-    // otherwise this’s root.
-    return root();
+    // NB: libweb_rust runs the method steps, see Rust/src/dom/node_interface.rs.
+    return const_cast<Node&>(*RustFFI::rust_dom_get_root_node(this, composed == RootNodeComposed::Yes));
 }
 
 GC::Ref<Node> Node::get_root_node(Bindings::GetRootNodeOptions const& options)
@@ -2557,16 +2245,8 @@ Utf16String Node::debug_description() const
 // https://dom.spec.whatwg.org/#concept-node-length
 size_t Node::length() const
 {
-    // 1. If node is a DocumentType or Attr node, then return 0.
-    if (is_document_type() || is_attribute())
-        return 0;
-
-    // 2. If node is a CharacterData node, then return node’s data’s length.
-    if (is_character_data())
-        return as<CharacterData>(*this).length_in_utf16_code_units();
-
-    // 3. Return the number of node’s children.
-    return child_count();
+    // NB: libweb_rust runs the algorithm, see Rust/src/dom/node.rs.
+    return RustFFI::rust_dom_node_length(this);
 }
 
 Layout::Node const* Node::layout_node(Layout::BegunRead const& read) const
@@ -2654,125 +2334,6 @@ void Node::set_needs_layout_update(SetNeedsLayoutReason reason)
     mark_box(marks);
 }
 
-// https://dom.spec.whatwg.org/#queue-a-mutation-record
-void Node::queue_mutation_record(Utf16FlyString const& type, Optional<Utf16FlyString> const& attribute_name, Optional<Utf16FlyString> const& attribute_namespace, Optional<Utf16String> const& old_value, ReadonlySpan<GC::Ref<Node>> added_nodes, ReadonlySpan<GC::Ref<Node>> removed_nodes, Node* previous_sibling, Node* next_sibling)
-{
-    auto& document = this->document();
-    auto& page = document.page();
-
-    // AD-HOC: A DOM mutation can change the accessibility tree, so ask the client to schedule a rebuild whenever an
-    // assistive technology is consuming it. This is independent of DevTools' mutation listener and of whether any
-    // MutationObserver is registered, so it runs before the observer-only bails below.
-    if (page.accessibility_interested()) {
-        document.invalidate_cached_accessibility_data(*this, attribute_name, added_nodes, removed_nodes);
-        page.client().page_did_change_accessibility_tree();
-    }
-
-    // A translated document translates the text the page adds or changes, which it learns of here, whether or not any
-    // MutationObserver is registered.
-    if (auto* translator = document.document_translator_if_exists())
-        translator->did_mutate(*this, type, attribute_name, old_value);
-
-    // OPTIMIZATION: Without an observer of this type in the document, or without registered observers on an inclusive
-    //               ancestor of the target, interestedObservers stays empty.
-    if (!document.has_mutation_observers_of_type(type) || !has_observed_inclusive_ancestor()) {
-        if (!page.listen_for_dom_mutations())
-            return;
-    }
-
-    // NOTE: We defer garbage collection until the end of the scope, since we can't safely use MutationObserver* as a hashmap key otherwise.
-    // FIXME: This is a total hack.
-    GC::DeferGC defer_gc(heap());
-
-    // 1. Let interestedObservers be an empty map.
-    // mutationObserver -> mappedOldValue
-    GC::OrderedRootHashMap<MutationObserver*, Optional<Utf16String>> interested_observers;
-
-    // 2. Let nodes be the inclusive ancestors of target.
-    // 3. For each node of nodes, and then for each registered of node’s registered observer list:
-    for (auto* node = this; node; node = node->parent()) {
-        auto* registered_observer_list = node->registered_observer_list();
-        if (!registered_observer_list)
-            continue;
-        for (auto& registered_observer : *registered_observer_list) {
-            // 1. Let options be registered’s options.
-            auto& options = registered_observer->options();
-
-            // 2. If none of the following are true
-            //      - node is not target and options["subtree"] is false
-            //      - type is "attributes" and options["attributes"] either does not exist or is false
-            //      - type is "attributes", options["attributeFilter"] exists, and options["attributeFilter"] does not contain name or namespace is non-null
-            //      - type is "characterData" and options["characterData"] either does not exist or is false
-            //      - type is "childList" and options["childList"] is false
-            //    then:
-            if (!(node != this && !options.subtree)
-                && !(type == MutationType::attributes && (!options.attributes.has_value() || !options.attributes.value()))
-                && !(type == MutationType::attributes && options.has_attribute_filter && (attribute_namespace.has_value() || !attribute_name.has_value() || !options.attribute_filter.contains_slow(attribute_name.value())))
-                && !(type == MutationType::characterData && (!options.character_data.has_value() || !options.character_data.value()))
-                && !(type == MutationType::childList && !options.child_list)) {
-                // 1. Let mo be registered’s observer.
-                auto mutation_observer = registered_observer->observer();
-
-                // 2. If interestedObservers[mo] does not exist, then set interestedObservers[mo] to null.
-                if (!interested_observers.contains(mutation_observer.ptr()))
-                    interested_observers.set(mutation_observer.ptr(), {});
-
-                // 3. If either type is "attributes" and options["attributeOldValue"] is true, or type is "characterData" and options["characterDataOldValue"] is true, then set interestedObservers[mo] to oldValue.
-                if ((type == MutationType::attributes && options.attribute_old_value.has_value() && options.attribute_old_value.value()) || (type == MutationType::characterData && options.character_data_old_value.has_value() && options.character_data_old_value.value()))
-                    interested_observers.set(mutation_observer.ptr(), old_value);
-            }
-        }
-    }
-
-    // 4. If interestedObservers is empty, then return.
-    if (interested_observers.is_empty() && !page.listen_for_dom_mutations())
-        return;
-
-    auto added_nodes_list = StaticNodeList::create(added_nodes);
-    auto removed_nodes_list = StaticNodeList::create(removed_nodes);
-
-    // 5. For each observer → mappedOldValue of interestedObservers:
-    for (auto& [observer, mapped_old_value] : interested_observers) {
-        // 1. Let record be a new MutationRecord object with its type set to type, target set to target, attributeName set to name, attributeNamespace set to namespace, oldValue set to mappedOldValue,
-        //    addedNodes set to addedNodes, removedNodes set to removedNodes, previousSibling set to previousSibling, and nextSibling set to nextSibling.
-        auto record = MutationRecord::create(type, *this, added_nodes_list, removed_nodes_list, previous_sibling, next_sibling, attribute_name, attribute_namespace, mapped_old_value);
-
-        // 2. Enqueue record to observer’s record queue.
-        observer->enqueue_record({}, move(record));
-
-        // 3. Append observer to the surrounding agent’s pending mutation observers.
-        auto& pending_mutation_observers = HTML::relevant_similar_origin_window_agent(*this).pending_mutation_observers;
-        if (!pending_mutation_observers.contains_slow(GC::Ref { *observer }))
-            pending_mutation_observers.append(*observer);
-    }
-
-    // 6. Queue a mutation observer microtask.
-    queue_mutation_observer_microtask(HTML::relevant_similar_origin_window_agent(*this));
-
-    // AD-HOC: Notify the UI if it is interested in DOM mutations (i.e. for DevTools).
-    if (page.listen_for_dom_mutations())
-        page.client().page_did_mutate_dom(type, *this, added_nodes_list, removed_nodes_list, previous_sibling, next_sibling, attribute_name);
-}
-
-// https://dom.spec.whatwg.org/#queue-a-tree-mutation-record
-void Node::queue_tree_mutation_record(ReadonlySpan<GC::Ref<Node>> added_nodes, ReadonlySpan<GC::Ref<Node>> removed_nodes, Node* previous_sibling, Node* next_sibling)
-{
-    // 1. Assert: either addedNodes or removedNodes is not empty.
-    VERIFY(added_nodes.size() > 0 || removed_nodes.size() > 0);
-
-    // 2. Queue a mutation record of "childList" for target with null, null, null, addedNodes, removedNodes, previousSibling, and nextSibling.
-    queue_mutation_record(MutationType::childList, {}, {}, {}, added_nodes, removed_nodes, previous_sibling, next_sibling);
-}
-
-// An element's attribute name filter holds those of its children.
-static void add_to_attribute_name_filter_of_parent(Node& parent, Node const& child)
-{
-    auto* parent_element = as_if<Element>(parent);
-    auto const* child_element = as_if<Element>(child);
-    if (parent_element && child_element)
-        parent_element->add_to_subtree_name_filter(child_element->subtree_name_filter());
-}
-
 void Node::append_child_impl(GC::Ref<Node> node)
 {
     VERIFY(!node->parent());
@@ -2781,28 +2342,6 @@ void Node::append_child_impl(GC::Ref<Node> node)
         return;
 
     RustFFI::rust_dom_insert_child(this, node.ptr(), nullptr);
-    account_for_linked_child(node);
-}
-
-// Puts node, which has just joined this node's children, in the C++ state that follows the children: the animation
-// counts and the attribute name filters.
-void Node::account_for_linked_child(Node& node)
-{
-    if (auto count = node.m_associated_animation_count_in_subtree)
-        change_associated_animation_count_in_subtree(count);
-    add_to_attribute_name_filter_of_parent(*this, node);
-}
-
-void Node::prepare_to_unlink_child(Node& node)
-{
-    if (auto count = node.m_associated_animation_count_in_subtree)
-        change_associated_animation_count_in_subtree(-static_cast<i32>(count));
-}
-
-void Node::change_associated_animation_count_in_subtree(i32 delta)
-{
-    for (auto* node = this; node; node = node->parent_or_shadow_host())
-        node->m_associated_animation_count_in_subtree += delta;
 }
 
 void Node::build_accessibility_tree(AccessibilityTreeNode& parent)
@@ -3451,35 +2990,6 @@ Optional<Utf16View> Node::first_valid_id(Utf16View value, Document const& docume
     return {};
 }
 
-void Node::add_registered_observer(RegisteredObserver& registered_observer)
-{
-    auto& registered_observer_list = ensure_rare_data().registered_observer_list;
-    if (!registered_observer_list)
-        registered_observer_list = make<Vector<GC::Ref<RegisteredObserver>>>();
-    registered_observer_list->append(registered_observer);
-    set_core_flag(RustFFI::NODE_HAS_REGISTERED_OBSERVERS, true);
-    document().add_mutation_observer_types(registered_observer.options());
-}
-
-bool Node::has_observed_inclusive_ancestor() const
-{
-    for (auto const* node = this; node; node = node->parent()) {
-        if (node->m_core.flags & RustFFI::NODE_HAS_REGISTERED_OBSERVERS)
-            return true;
-    }
-    return false;
-}
-
-Vector<GC::Ref<RegisteredObserver>>* Node::registered_observer_list()
-{
-    return m_rare_data ? m_rare_data->registered_observer_list.ptr() : nullptr;
-}
-
-Vector<GC::Ref<RegisteredObserver>> const* Node::registered_observer_list() const
-{
-    return m_rare_data ? m_rare_data->registered_observer_list.ptr() : nullptr;
-}
-
 bool Node::has_inclusive_ancestor_with_display_none_ignoring_animations() const
 {
     // NB: Only each ancestor's display matters here, so read it out of the record's box group
@@ -3504,12 +3014,8 @@ bool Node::has_inclusive_ancestor_with_display_none_ignoring_animations() const
 
 GC::Ptr<ShadowRoot> Node::containing_shadow_root()
 {
-    if (auto* shadow_root = as_if<ShadowRoot>(*this))
-        return shadow_root->host()->containing_shadow_root();
-
-    if (auto* shadow_root = as_if<ShadowRoot>(root()))
-        return shadow_root;
-    return nullptr;
+    // NB: libweb_rust finds it, see Rust/src/dom/queries.rs.
+    return static_cast<ShadowRoot*>(const_cast<Node*>(RustFFI::rust_dom_containing_shadow_root(this)));
 }
 
 // NB: The callbacks take nodes as GC::Ref<Node> and GC::Ptr<Node>, which libweb_rust passes as pointers.
@@ -3521,41 +3027,27 @@ static_assert(IsTriviallyCopyable<GC::Ptr<Node>> && sizeof(GC::Ptr<Node>) == siz
 class RustDOMHooks {
 public:
     // https://dom.spec.whatwg.org/#concept-node-insert
-    template<RustFFI::InsertionKind kind>
-    static void begin_insertion(Node* parent, Node* node, ReadonlySpan<GC::Ref<Node>> nodes)
+    // NB: The parser's insertions leave this out, see RustFFI::InsertionKind::Parser.
+    static void begin_insertion(Node* parent, Node* node)
     {
         auto& document = parent->document();
 
-        // NB: The parser's insertions leave these out, see RustFFI::InsertionKind::Parser.
-        if constexpr (kind == RustFFI::InsertionKind::Dom) {
-            // NB: Mutations during a recorded editing command must go through the Editing proxy functions.
-            if (auto history = document.editing_history_if_exists())
-                history->notify_dom_mutation();
+        // NB: Mutations during a recorded editing command must go through the Editing proxy functions.
+        if (auto history = document.editing_history_if_exists())
+            history->notify_dom_mutation();
 
-            // OPTIMIZATION: Geometry reads defer replayable selector facts, but a tree mutation changes
-            //               authoritative relationships. Consume that style-change boundary while the old
-            //               tree is still intact.
-            document.flush_deferred_style_change_event();
-            if (node && &node->document() != &document)
-                node->document().flush_deferred_style_change_event();
-        }
-
-        // 4. If node is a DocumentFragment node:
-        //    2. Queue a tree mutation record for node with « », nodes, null, and null.
-        //    NOTE: This step intentionally does not pay attention to suppressObservers.
-        if (node && is<DocumentFragment>(*node))
-            node->queue_tree_mutation_record({}, nodes, nullptr, nullptr);
+        // OPTIMIZATION: Geometry reads defer replayable selector facts, but a tree mutation changes
+        //               authoritative relationships. Consume that style-change boundary while the old
+        //               tree is still intact.
+        document.flush_deferred_style_change_event();
+        if (node && &node->document() != &document)
+            node->document().flush_deferred_style_change_event();
     }
 
     // https://dom.spec.whatwg.org/#concept-node-insert
     template<RustFFI::InsertionKind kind>
     static void inserted_into_children(Node* parent, Node* node, bool* any_node_has_post_connection_steps)
     {
-        // NB: libweb_rust has run steps 7.2 to 7.6 before this, see Rust/src/dom/insert.rs, which leave node out of
-        //     the children of a document that does not allow it.
-        if (node->parent() == parent)
-            parent->account_for_linked_child(*node);
-
         // NB: The parser's insertions leave out the style engine's records, see RustFFI::InsertionKind::Parser.
         if constexpr (kind == RustFFI::InsertionKind::Parser) {
             // 7. For each shadow-including inclusive descendant inclusiveDescendant of node, in shadow-including tree
@@ -3623,13 +3115,9 @@ public:
 
     // https://dom.spec.whatwg.org/#concept-node-insert
     template<RustFFI::InsertionKind kind>
-    static void end_insertion(Node* parent, Node* node, ReadonlySpan<GC::Ref<Node>> nodes, Node* previous_sibling, Node* child, bool suppress_observers)
+    static void end_insertion(Node* parent, Node* node, ReadonlySpan<GC::Ref<Node>> nodes)
     {
-        // 8. If suppressObservers is false, then queue a tree mutation record for parent with nodes, « »,
-        //    previousSibling, and child.
-        // OPTIMIZATION: libweb_rust suppresses the record when no one would hear of it, see Rust/src/dom/mutation_observers.rs.
-        if (!suppress_observers)
-            parent->queue_tree_mutation_record(nodes, {}, previous_sibling, child);
+        // NB: libweb_rust queues the tree mutation record of step 8 before this, see Rust/src/dom/insert.rs.
 
         // 9. Run the children changed steps for parent.
         Node::ChildrenChangedMetadata metadata { Node::ChildrenChangedMetadata::Type::Inserted, *node };
@@ -3658,16 +3146,25 @@ public:
     }
 
     // https://dom.spec.whatwg.org/#concept-node-insert
-    template<RustFFI::InsertionKind kind>
-    static void finish_insertion(ReadonlySpan<GC::Ref<Node>> nodes, bool should_run_post_connection_steps)
+    static void run_post_connection_steps(ReadonlySpan<GC::Ref<Node>> nodes)
     {
-        if (should_run_post_connection_steps)
-            run_post_connection_steps(nodes);
+        // NB: libweb_rust collected staticNodeList, of the nodes whose class has post-connection steps, in memory the
+        //     heap does not scan, see Rust/src/dom/insert.rs.
+        GC::RootVector<GC::Ref<Node>, 1> static_node_list;
+        static_node_list.ensure_capacity(nodes.size());
+        for (auto node : nodes)
+            static_node_list.unchecked_append(node);
 
-        // NB: The parser's insertions leave the list numbering alone, see RustFFI::InsertionKind::Parser.
-        if constexpr (kind == RustFFI::InsertionKind::Parser)
-            return;
+        // 12. For each node of staticNodeList: if node is connected, then run the post-connection steps with node.
+        for (auto& node : static_node_list) {
+            if (node->is_connected())
+                node->post_connection();
+        }
+    }
 
+    // NB: The parser's insertions leave the list numbering alone, see RustFFI::InsertionKind::Parser.
+    static void schedule_list_item_renumbering(ReadonlySpan<GC::Ref<Node>> nodes)
+    {
         // AD-HOC: An inserted list item can renumber the list-item counter for its list owner's whole list.
         //         Appending to a forward counter does not change any existing counter value.
         for (auto& inserted_node : nodes) {
@@ -3740,7 +3237,6 @@ public:
             node->report_removal_to_style_engine(*parent);
         }
 
-        parent->prepare_to_unlink_child(*node);
         return facts;
     }
 
@@ -3760,21 +3256,9 @@ public:
     }
 
     // https://dom.spec.whatwg.org/#concept-node-remove
-    static void finish_removal(Node* node, Node* parent, Node* old_previous_sibling, Node* old_next_sibling, bool parent_is_observed, bool suppress_observers, bool is_one_of_all_children)
+    static void finish_removal(Node* node, Node* parent, Node* old_previous_sibling)
     {
-        // 15. Add transient registered observers given node and parent.
-        // OPTIMIZATION: Only the registered observers of parent's inclusive ancestors add any, which libweb_rust tells.
-        if (parent_is_observed)
-            node->add_transient_registered_observers(*parent);
-
-        // 16. If suppressObservers is false, then queue a tree mutation record for parent with « », « node »,
-        //     oldPreviousSibling, and oldNextSibling.
-        if (!suppress_observers)
-            node->queue_tree_mutation_record_for_removal(*parent, old_previous_sibling, old_next_sibling);
-
-        // NB: The removal of all children runs step 17 once, see end_removing_all_children().
-        if (is_one_of_all_children)
-            return;
+        // NB: libweb_rust runs steps 15 and 16 before this, see Rust/src/dom/remove.rs.
 
         // 17. Run the children changed steps for parent.
         Node::ChildrenChangedMetadata metadata { Node::ChildrenChangedMetadata::Type::Removal, *node, old_previous_sibling };
@@ -3807,11 +3291,6 @@ public:
     }
 
     // https://dom.spec.whatwg.org/#move
-    static void after_move_unlink(Node* node, Node* old_parent)
-    {
-        node->after_move_unlink(*old_parent);
-    }
-
     // https://dom.spec.whatwg.org/#move
     static void after_move_link(MoveScope* scope, Node* node, Node* old_parent, Node* old_parent_root, Node* new_parent)
     {
@@ -3831,9 +3310,9 @@ public:
     }
 
     // https://dom.spec.whatwg.org/#move
-    static void end_move(MoveScope* scope, Node* node, Node* old_parent, Node* new_parent, Node* old_previous_sibling, Node* old_next_sibling, Node* new_previous_sibling, Node* child)
+    static void end_move(MoveScope* scope, Node* node, Node* old_parent, Node* new_parent, Node* old_previous_sibling)
     {
-        node->end_move(*scope, *old_parent, *new_parent, old_previous_sibling, old_next_sibling, new_previous_sibling, child);
+        node->end_move(*scope, *old_parent, *new_parent, old_previous_sibling);
     }
 
     // https://dom.spec.whatwg.org/#clone-a-single-node
@@ -3984,25 +3463,131 @@ public:
         return static_cast<HTMLCollection const*>(collection)->element_matches_filter(static_cast<Element const&>(*node));
     }
 
-    // https://dom.spec.whatwg.org/#queue-a-tree-mutation-record
-    static void queue_tree_mutation_record(Node* target, ReadonlySpan<GC::Ref<Node>> added_nodes, ReadonlySpan<GC::Ref<Node>> removed_nodes, Node* previous_sibling, Node* next_sibling)
+    static void ensure_rare_data(Node* node)
     {
-        target->queue_tree_mutation_record(added_nodes, removed_nodes, previous_sibling, next_sibling);
+        (void)node->ensure_rare_data();
+    }
+
+    static Utf16FlyString const& mutation_record_type(RustFFI::MutationRecordType type)
+    {
+        switch (type) {
+        case RustFFI::MutationRecordType::ChildList:
+            return MutationType::childList;
+        case RustFFI::MutationRecordType::Attributes:
+            return MutationType::attributes;
+        case RustFFI::MutationRecordType::CharacterData:
+            return MutationType::characterData;
+        }
+        VERIFY_NOT_REACHED();
+    }
+
+    static Optional<Utf16FlyString> optional_fly_string(FlatPtr raw)
+    {
+        if (!raw)
+            return {};
+        return Utf16FlyString::from_raw(raw);
+    }
+
+    // https://dom.spec.whatwg.org/#queue-a-mutation-record
+    static void mutation_side_effects(Node* target, RustFFI::MutationRecordFacts const* facts, ReadonlySpan<GC::Ref<Node>> added_nodes, ReadonlySpan<GC::Ref<Node>> removed_nodes, Node* previous_sibling, Node* next_sibling)
+    {
+        auto& document = target->document();
+        auto& page = document.page();
+        auto const& type = mutation_record_type(facts->record_type);
+        auto attribute_name = optional_fly_string(facts->name);
+
+        // AD-HOC: A DOM mutation can change the accessibility tree, so ask the client to schedule a rebuild whenever an
+        //         assistive technology is consuming it. This is independent of DevTools' mutation listener and of
+        //         whether any MutationObserver is registered.
+        if (page.accessibility_interested()) {
+            document.invalidate_cached_accessibility_data(*target, attribute_name, added_nodes, removed_nodes);
+            page.client().page_did_change_accessibility_tree();
+        }
+
+        // AD-HOC: A translated document translates the text the page adds or changes, which it learns of here, whether
+        //         or not any MutationObserver is registered.
+        if (auto* translator = document.document_translator_if_exists()) {
+            Optional<Utf16String> old_value;
+            if (!facts->old_value_is_null)
+                old_value = Utf16String::from_raw(facts->old_value);
+            translator->did_mutate(*target, type, attribute_name, old_value);
+        }
+
+        // AD-HOC: Notify the UI if it is interested in DOM mutations (i.e. for DevTools).
+        if (page.listen_for_dom_mutations())
+            page.client().page_did_mutate_dom(type, *target, StaticNodeList::create(added_nodes), StaticNodeList::create(removed_nodes), previous_sibling, next_sibling, attribute_name);
+    }
+
+    // https://dom.spec.whatwg.org/#queue-a-mutation-record
+    static void enqueue_mutation_records(Node* target, RustFFI::MutationRecordFacts const* facts, ReadonlySpan<GC::Ref<Node>> added_nodes, ReadonlySpan<GC::Ref<Node>> removed_nodes, Node* previous_sibling, Node* next_sibling, ReadonlySpan<RustFFI::InterestedObserver> interested_observers)
+    {
+        auto const& type = mutation_record_type(facts->record_type);
+        auto attribute_name = optional_fly_string(facts->name);
+        auto attribute_namespace = optional_fly_string(facts->namespace_uri);
+        Optional<Utf16String> old_value;
+        if (!facts->old_value_is_null)
+            old_value = Utf16String::from_raw(facts->old_value);
+
+        // NB: The observers come as pointers from libweb_rust's memory, which a collection would not keep in place.
+        GC::DeferGC defer_gc(target->heap());
+
+        auto added_nodes_list = StaticNodeList::create(added_nodes);
+        auto removed_nodes_list = StaticNodeList::create(removed_nodes);
+        auto& surrounding_agent = HTML::relevant_similar_origin_window_agent(*target);
+
+        // 5. For each observer → mappedOldValue of interestedObservers:
+        for (auto const& interested_observer : interested_observers) {
+            auto& observer = *static_cast<MutationObserver*>(const_cast<void*>(interested_observer.observer));
+
+            // 1. Let record be a new MutationRecord object with its type set to type, target set to target, attributeName
+            //    set to name, attributeNamespace set to namespace, oldValue set to mappedOldValue, addedNodes set to
+            //    addedNodes, removedNodes set to removedNodes, previousSibling set to previousSibling, and nextSibling
+            //    set to nextSibling.
+            auto record = MutationRecord::create(type, *target, added_nodes_list, removed_nodes_list, previous_sibling, next_sibling, attribute_name, attribute_namespace, interested_observer.mapped_old_value ? old_value : Optional<Utf16String> {});
+
+            // 2. Enqueue record to observer’s record queue.
+            observer.enqueue_record({}, move(record));
+
+            // 3. Append observer to the surrounding agent’s pending mutation observers.
+            if (!surrounding_agent.pending_mutation_observers.contains_slow(GC::Ref { observer }))
+                surrounding_agent.pending_mutation_observers.append(observer);
+        }
+
+        // 6. Queue a mutation observer microtask.
+        queue_mutation_observer_microtask(surrounding_agent);
+    }
+
+    // https://dom.spec.whatwg.org/#add-transient-registered-observers
+    static void transient_registered_observer_added(void const* observer_pointer, Node* node)
+    {
+        auto& observer = *static_cast<MutationObserver*>(const_cast<void*>(observer_pointer));
+
+        // 6. Append a weak reference to node to observer’s transient node set.
+        observer.append_to_transient_node_set({}, *node);
+
+        // 7. Append observer to the surrounding agent’s pending mutation observers.
+        auto& surrounding_agent = HTML::relevant_similar_origin_window_agent(*node);
+        if (!surrounding_agent.pending_mutation_observers.contains_slow(GC::Ref { observer }))
+            surrounding_agent.pending_mutation_observers.append(observer);
+
+        // 8. Queue a mutation observer microtask.
+        queue_mutation_observer_microtask(surrounding_agent);
     }
 };
 
 template<RustFFI::InsertionKind kind>
 static constexpr RustFFI::InsertionHooks s_rust_insertion_hooks {
-    .begin_insertion = RustDOMHooks::begin_insertion<kind>,
     .inserted_into_children = RustDOMHooks::inserted_into_children<kind>,
     .run_insertion_steps = RustDOMHooks::run_insertion_steps<kind>,
     .end_insertion = RustDOMHooks::end_insertion<kind>,
-    .finish_insertion = RustDOMHooks::finish_insertion<kind>,
 };
 
 static constexpr RustFFI::DomHooks s_rust_dom_hooks {
     .insertion = s_rust_insertion_hooks<RustFFI::InsertionKind::Dom>,
     .parser_insertion = s_rust_insertion_hooks<RustFFI::InsertionKind::Parser>,
+    .begin_insertion = RustDOMHooks::begin_insertion,
+    .run_post_connection_steps = RustDOMHooks::run_post_connection_steps,
+    .schedule_list_item_renumbering = RustDOMHooks::schedule_list_item_renumbering,
     .begin_removing_all_children = RustDOMHooks::begin_removing_all_children,
     .end_removing_all_children = RustDOMHooks::end_removing_all_children,
     .prepare_removal = RustDOMHooks::prepare_removal,
@@ -4012,7 +3597,6 @@ static constexpr RustFFI::DomHooks s_rust_dom_hooks {
     .adopt_from_other_document = RustDOMHooks::adopt_from_other_document,
     .moving = {
         .begin_move = RustDOMHooks::begin_move,
-        .after_unlink = RustDOMHooks::after_move_unlink,
         .after_link = RustDOMHooks::after_move_link,
         .run_moving_steps = RustDOMHooks::run_moving_steps,
         .end_move = RustDOMHooks::end_move,
@@ -4030,11 +3614,14 @@ static constexpr RustFFI::DomHooks s_rust_dom_hooks {
     .live_range_boundary_points_set = RustDOMHooks::live_range_boundary_points_set,
     .call_node_filter = RustDOMHooks::call_node_filter,
     .collection_filter_matches = RustDOMHooks::collection_filter_matches,
-    .queue_tree_mutation_record = RustDOMHooks::queue_tree_mutation_record,
+    .ensure_rare_data = RustDOMHooks::ensure_rare_data,
+    .mutation_side_effects = RustDOMHooks::mutation_side_effects,
+    .enqueue_mutation_records = RustDOMHooks::enqueue_mutation_records,
+    .transient_registered_observer_added = RustDOMHooks::transient_registered_observer_added,
     .attribute_changed = RustAttributeHooks::attribute_changed,
     .synchronize_style_attribute = RustAttributeHooks::synchronize_style_attribute,
+    .trusted_types_compliant_attribute_value = RustAttributeHooks::trusted_types_compliant_attribute_value,
     .character_data_replaced = RustCharacterDataHooks::character_data_replaced,
-    .attr_state_equals = attr_state_equals,
     .selection_range = RustCharacterDataHooks::selection_range,
 };
 

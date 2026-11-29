@@ -12,6 +12,8 @@ use super::hooks::IsSubtreeRoot;
 use super::hooks::MoveScope;
 use super::id_map;
 use super::links;
+use super::mutation_observers::add_transient_registered_observers;
+use super::mutation_observers::queue_a_tree_mutation_record;
 use super::node::Node;
 use super::node::NodeCell;
 use super::node_core::NodeType;
@@ -174,7 +176,7 @@ pub(crate) fn move_node(
     assign_slots_after_unlinking(main_thread, node, old_parent, old_parent_root);
 
     // 17. Add transient registered observers given node and oldParent.
-    hooks::after_move_unlink(main_thread, node, old_parent);
+    add_transient_registered_observers(main_thread, node, old_parent);
 
     // 18. If child is non-null:
     //     1. For each live range whose start node is newParent and start offset is greater than child’s index:
@@ -205,8 +207,7 @@ pub(crate) fn move_node(
         });
     }
 
-    // NB: The callback does what the move does for the C++ state that follows the children of newParent, the style
-    //     engine and layout, see hooks::after_move_link().
+    // NB: The callback does what the move does for the style engine and layout, see hooks::after_move_link().
     hooks::after_move_link(main_thread, scope, node, old_parent, old_parent_root, new_parent);
 
     // 22. If newParent is a shadow host whose shadow root’s slot assignment is "named" and node is a slottable, then
@@ -245,20 +246,21 @@ pub(crate) fn move_node(
     });
 
     // 26. Queue a tree mutation record for oldParent with « », « node », oldPreviousSibling, and oldNextSibling.
-    // 27. Queue a tree mutation record for newParent with « node », « », newPreviousSibling, and child.
-    // NB: The callback also does what the move does for the styles it changed, and for an <html> or media element
-    //     parent, see hooks::end_move().
-    hooks::end_move(
+    queue_a_tree_mutation_record(
         main_thread,
-        scope,
-        node,
         old_parent,
-        new_parent,
+        &[],
+        &[node],
         old_previous_sibling,
         old_next_sibling,
-        new_previous_sibling,
-        child,
     );
+
+    // 27. Queue a tree mutation record for newParent with « node », « », newPreviousSibling, and child.
+    queue_a_tree_mutation_record(main_thread, new_parent, &[node], &[], new_previous_sibling, child);
+
+    // NB: The callback does what the move does for the styles it changed, and for an <html> or media element parent,
+    //     see hooks::end_move().
+    hooks::end_move(main_thread, scope, node, old_parent, new_parent, old_previous_sibling);
 
     bump_dom_tree_version(main_thread, old_parent);
     bump_dom_tree_version(main_thread, new_parent);
@@ -266,17 +268,18 @@ pub(crate) fn move_node(
     MoveValidity::Valid
 }
 
-/// Moves `node` into `new_parent` before `child`, for DOM::Node, with `scope`, the C++ state the callbacks keep across
-/// the move, and answers which DOMException to throw if it throws one.
+/// The moveBefore(node, child) method steps on `this`, for DOM::ParentNode, with `scope`, the C++ state the callbacks
+/// keep across the move, which answer which DOMException to throw if they throw one.
+/// https://dom.spec.whatwg.org/#dom-parentnode-movebefore
 ///
 /// # Safety
 ///
 /// The nodes must be live, `scope` must be a DOM::MoveScope that lives for the call, and the call must be made on the
 /// main thread.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_dom_move(
+pub unsafe extern "C" fn rust_dom_move_before(
+    this: &NodeCell,
     node: &NodeCell,
-    new_parent: &NodeCell,
     child: RawNullableNodeRef,
     scope: &mut MoveScope,
 ) -> MoveValidity {
@@ -284,8 +287,18 @@ pub unsafe extern "C" fn rust_dom_move(
     let mut main_thread = unsafe { main_thread() };
     // SAFETY: The nodes are live.
     let reference = |cell| unsafe { NodeRef::from_cell(cell, &main_thread) };
-    let (node, new_parent) = (reference(node), reference(new_parent));
-    move_node(&mut main_thread, node, new_parent, child.into(), scope)
+    let (this, node) = (reference(this), reference(node));
+
+    // 1. Let referenceChild be child.
+    let mut reference_child: Option<NodeRef> = child.into();
+
+    // 2. If referenceChild is node, then set referenceChild to node’s next sibling.
+    if reference_child == Some(node) {
+        reference_child = node.next_sibling();
+    }
+
+    // 3. Move node into this before referenceChild.
+    move_node(&mut main_thread, node, this, reference_child, scope)
 }
 
 #[cfg(test)]
