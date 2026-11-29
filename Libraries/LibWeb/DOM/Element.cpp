@@ -2859,8 +2859,8 @@ bool Element::has_synthetic_pseudo_elements(Layout::BegunRead const& read) const
 
 void Element::serialize_children_as_json(Layout::BegunRead const& read, JsonObjectSerializer<Utf16StringBuilder>& element_object) const
 {
-    // Pseudo-elements are known only by their boxes, which a document whose layout is known to be stale doesn't have.
-    bool has_pseudo_elements = !document().layout_is_known_stale() && this->has_synthetic_pseudo_elements(read);
+    // Pseudo-elements are known only by their boxes, which a document whose layout is stale doesn't have.
+    bool has_pseudo_elements = document().layout_is_up_to_date() && this->has_synthetic_pseudo_elements(read);
     if (!is_shadow_host() && !has_child_nodes() && !has_pseudo_elements)
         return;
 
@@ -5789,8 +5789,8 @@ void Element::attribute_changed(Utf16FlyString const& local_name, Optional<Utf16
     auto value_or_empty = value.has_value() ? value->utf16_view() : u""sv;
 
     if (local_name == HTML::AttributeNames::id) {
-        // NB: libweb_rust has already kept the element's new ID, see Rust/src/dom/attributes.rs, so the old one is
-        //     worked out from the old value.
+        // NB: libweb_rust has already kept the element's new ID, and staged it with the style engine, see
+        //     Rust/src/dom/attributes.rs, so the old one is worked out from the old value.
         Optional<Utf16FlyString> old_id;
         if (old_value.has_value() && !old_value->is_empty())
             old_id = Utf16FlyString::from_utf16(old_value->utf16_view());
@@ -5812,20 +5812,12 @@ void Element::attribute_changed(Utf16FlyString const& local_name, Optional<Utf16
         if (is_connected())
             document().element_name_changed({}, *this);
     } else if (local_name == HTML::AttributeNames::class_) {
-        // Elements without a StyleEngine identity have no feature state to update. Avoid moving
-        // their class list out just for record_element_class_list_changed() to reject the update.
-        Optional<ClassNames> old_style_engine_classes;
-        if (style_node_id().value() != 0)
-            old_style_engine_classes = move(m_element_core.classes);
-
-        // NB: libweb_rust parses the classes, see Rust/src/dom/attributes.rs.
-        RustFFI::rust_dom_set_classes(this, value.has_value() ? value->raw_identity() : 0, !value.has_value());
+        // NB: libweb_rust has already parsed the classes, and staged those that joined or left with the style engine,
+        //     see Rust/src/dom/attributes.rs.
         if (auto* rare_data = element_rare_data(); rare_data && rare_data->class_list)
             rare_data->class_list->associated_attribute_changed(value);
 
-        if (old_style_engine_classes.has_value())
-            CSS::record_element_class_list_changed(*this, old_style_engine_classes->span());
-        else if (is_connected())
+        if (style_node_id().value() == 0 && is_connected())
             CSS::record_waiting_element_classes_changed(*this);
     } else if (local_name == HTML::AttributeNames::style) {
         // https://drafts.csswg.org/cssom/#ref-for-cssstyledeclaration-updating-flag

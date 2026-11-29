@@ -1675,9 +1675,9 @@ bool Node::is_uninteresting_whitespace_node() const
 
 IterationDecision Node::serialize_child_as_json(JsonArraySerializer<Utf16StringBuilder>& children_array, Node const& child) const
 {
-    // In a document whose layout is known to be stale, no box says if whitespace renders, so it's left out, as the
-    // whitespace of a text node without a box is.
-    auto is_uninteresting_whitespace = child.document().layout_is_known_stale()
+    // In a document whose layout is stale, no box says if whitespace renders, so it's left out, as the whitespace of a
+    // text node without a box is.
+    auto is_uninteresting_whitespace = !child.document().layout_is_up_to_date()
         ? is<Text>(child) && static_cast<Text const&>(child).data().is_ascii_whitespace()
         : child.is_uninteresting_whitespace_node();
     if (is_uninteresting_whitespace)
@@ -1691,9 +1691,11 @@ IterationDecision Node::serialize_child_as_json(JsonArraySerializer<Utf16StringB
 void Node::serialize_tree_as_json(JsonObjectSerializer<Utf16StringBuilder>& object) const
 {
     Layout::ForcedReadScope read { document() };
-    // A document whose layout is known to be stale, as that of a display: none iframe is (no rendering update lays it
-    // out), is serialized without what its boxes say: They aren't the boxes its nodes would get.
-    auto const* box = document().layout_is_known_stale() ? nullptr : this->layout_node(read);
+    // A document whose layout is stale, as that of a display: none iframe is (no rendering update lays it out), is
+    // serialized without what its boxes say: They aren't the boxes its nodes would get.
+    // NB: Whether layout is known to be stale isn't enough here: Writes the host has yet to apply leave it unknown, and
+    //     the read of a layout node applies them, after which it can be known.
+    auto const* box = document().layout_is_up_to_date() ? this->layout_node(read) : nullptr;
     MUST(object.add("name"sv, node_name().view()));
     MUST(object.add("id"sv, unique_id().value()));
     bool serialized_content_document = false;
@@ -3316,6 +3318,11 @@ public:
         return definition && definition->disable_shadow();
     }
 
+    static void style_engine_staged_first_input(Node* document)
+    {
+        static_cast<Document&>(*document).style_computer().style_engine().note_staged_first_input();
+    }
+
     static void construct_shadow_root(Node* shadow_root)
     {
         (void)GC::CellConstructionHook<ShadowRoot>::construct_payload(*shadow_root);
@@ -3478,6 +3485,7 @@ static constexpr RustFFI::DomHooks s_rust_dom_hooks {
     .trusted_types_compliant_attribute_value = RustAttributeHooks::trusted_types_compliant_attribute_value,
     .character_data_replaced = RustCharacterDataHooks::character_data_replaced,
     .selection_range = RustCharacterDataHooks::selection_range,
+    .style_engine_staged_first_input = RustDOMHooks::style_engine_staged_first_input,
     .custom_element_definition_disables_shadow = RustDOMHooks::custom_element_definition_disables_shadow,
     .construct_shadow_root = RustDOMHooks::construct_shadow_root,
     .drop_hook_exception = [](RustFFI::HookException* exception) { (void)take_hook_exception(*exception); },

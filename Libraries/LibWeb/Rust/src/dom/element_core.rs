@@ -136,6 +136,25 @@ impl ClassNamesField {
         }
     }
 
+    /// Moves the classes out, which leaves none.
+    ///
+    /// # Safety
+    ///
+    /// Nothing may borrow the classes.
+    pub(super) unsafe fn take(&self) -> TakenClassNames {
+        let taken = Self::new();
+        // SAFETY: Guaranteed by the caller. The classes and the outline buffer move to the new field, which owns them
+        //         from here on, and this one holds none.
+        unsafe {
+            *taken.size.get() = core::ptr::replace(self.size.get(), 0);
+            *taken.capacity.get() = core::ptr::replace(self.capacity.get(), 1);
+            *taken.outline_buffer.get() = core::ptr::replace(self.outline_buffer.get(), core::ptr::null());
+            let inline_class = self.inline_class.replace(empty_fly_string());
+            drop(taken.inline_class.replace(inline_class));
+        }
+        TakenClassNames(taken)
+    }
+
     /// Appends the class `class`.
     ///
     /// # Safety
@@ -169,6 +188,24 @@ impl ClassNamesField {
             *self.capacity.get() = u32::try_from(classes.capacity()).expect("an element has fewer than 2^32 classes");
             *self.outline_buffer.get() = classes.as_mut_ptr().cast::<FlyStringField>().cast_const();
         }
+    }
+}
+
+/// Classes moved out of an element, which they are released with.
+pub(super) struct TakenClassNames(ClassNamesField);
+
+impl TakenClassNames {
+    /// The classes, in order.
+    #[inline(always)]
+    pub(super) fn as_slice(&self) -> &[FlyStringField] {
+        self.0.as_slice()
+    }
+}
+
+impl Drop for TakenClassNames {
+    fn drop(&mut self) {
+        // SAFETY: Nothing outside the field borrows the classes it owns.
+        unsafe { self.0.clear() }
     }
 }
 
@@ -618,6 +655,10 @@ pub const ELEMENT_IS_CUSTOM: u8 = 1 << 5;
 /// Whether the style of a child of the element read the child's place among its siblings, which C++ sets as it computes
 /// that style, and never clears.
 pub const ELEMENT_CHILD_STYLE_USES_TREE_COUNTING_FUNCTION: u8 = 1 << 6;
+/// Whether the element holds a style node whose initial features its style engine has not been told yet, which C++ keeps
+/// as it defers and publishes them. Until they are published, they say what the element is, so a change to one of the
+/// facts they carry stages nothing.
+pub const ELEMENT_INITIAL_STYLE_FEATURES_PENDING: u8 = 1 << 7;
 
 // The ELEMENT_REFLECTION_* flags, of an element's reflection_flags.
 

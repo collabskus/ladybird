@@ -22,6 +22,7 @@ pub(crate) mod async_iterable;
 pub(crate) mod callback;
 pub(crate) mod conversions;
 pub(crate) mod cpp_cell;
+pub(crate) mod dom_event_target;
 pub(crate) mod dom_node;
 pub(crate) mod dom_range;
 pub(crate) mod environment_settings_object;
@@ -36,6 +37,8 @@ pub(crate) mod maplike;
 pub(crate) mod new_global_object;
 pub(crate) mod promise;
 pub(crate) mod realm_data;
+#[cfg(web_idl_bindings)]
+pub(crate) mod reflection;
 pub(crate) mod services;
 pub(crate) mod setlike;
 pub(crate) mod structured_data;

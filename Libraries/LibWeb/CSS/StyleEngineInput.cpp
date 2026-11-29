@@ -451,15 +451,6 @@ void record_text_connected(DOM::Text& text)
     record_node_connected(text, *style_engine);
 }
 
-// Data only ever arrives with the node or is replaced wholesale, so those are the two places it is published from.
-void record_text_data_changed(DOM::Text& text)
-{
-    auto* style_engine = style_engine_for(text);
-    if (!style_engine || text.style_node_id() == no_style_node)
-        return;
-    StyleEngineFFI::style_engine_set_text_data(style_engine->host(), text.style_node_id().value(), &text);
-}
-
 // The document's identity, minted before anything connects under it.
 //
 // The document is not an element and gets no style, but it is the parent the document element's place in the DOM
@@ -3276,22 +3267,9 @@ void record_element_id_changed(DOM::Element& element, Optional<Utf16FlyString> c
         return;
     }
 
-    // NB: `getElementById` is case-sensitive in every mode, so the engine finds the element by its ID as it is written
-    //     rather than as a quirks-mode selector folds it.
-    style_engine->record_element_id_change(element, !element.initial_style_features_pending());
-
+    // NB: libweb_rust has staged the element's new ID with the engine, see Rust/src/dom/attributes.rs.
     if (element.is_svg_geometry_element())
         style_engine->record_derived_element_style_input_change(element.style_node_id(), StyleEngine::PublishedStyle | StyleEngine::RecomputeStyle);
-}
-
-void record_element_class_list_changed(DOM::Element& element, ReadonlySpan<Utf16FlyString> old_classes)
-{
-    auto* style_engine = style_engine_for_identified(element);
-    if (!style_engine)
-        return;
-
-    // NB: One class delta per class that actually gained or lost membership, as the document folds the names.
-    style_engine->record_element_class_change(element, !element.initial_style_features_pending(), old_classes);
 }
 
 void record_element_attribute_changed(DOM::Element& element, Utf16FlyString const& name, Optional<Utf16FlyString> const& namespace_uri, Optional<Utf16String> const& old_value, Optional<Utf16String> const& new_value)

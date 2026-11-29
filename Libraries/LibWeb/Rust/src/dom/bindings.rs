@@ -39,6 +39,13 @@ use super::character_data::split_text_after_checking_offset;
 use super::character_data::substring_data as character_data_substring_data;
 use super::character_data::whole_text as text_whole_text;
 use super::clone::{CloneError, Cloning, clone_a_node};
+use super::event_listeners::callback_object_identity;
+use super::event_listeners::contains_matching_event_listener;
+use super::event_listeners::default_passive_value_of_type;
+use super::event_listeners::remove_matching_event_listener;
+use super::event_target::EVENT_TARGET_IS_WINDOW;
+pub use super::event_target::EventTargetCell;
+use super::event_target::EventTargetRef;
 pub use super::hooks::FallbackRegistry;
 pub use super::hooks::HookException;
 use super::id_map::get_an_element_by_id;
@@ -118,6 +125,7 @@ use super::slots::SHADOW_ROOT_DELEGATES_FOCUS;
 use super::slots::SHADOW_ROOT_SERIALIZABLE;
 use super::slots::ShadowRootCore;
 use super::strings::BorrowedString;
+use super::strings::StringField;
 use super::strings::units_contain_ascii_string;
 use super::strings::units_equal_ascii;
 use crate::stage::MainThread;
@@ -174,6 +182,103 @@ pub unsafe fn wrappable_is_range(wrappable: NonNull<c_void>, interface: RangeInt
     // SAFETY: Guaranteed by the caller.
     let type_id = unsafe { node_class_id_of_wrappable(wrappable) }.index();
     u16::try_from(type_id).is_ok_and(|type_id| interface.is_implemented_by(type_id))
+}
+
+/// Whether the C++ object that a wrapper wraps is an event target.
+///
+/// # Safety
+///
+/// `wrappable` must be the start of a live Bindings::Wrappable, such as the cell in the wrappable slot of a platform
+/// object.
+#[inline(always)]
+pub unsafe fn wrappable_is_event_target(wrappable: NonNull<c_void>) -> bool {
+    // SAFETY: Every wrappable starts with a WrappablePrefix, which Node.h asserts, and it is live.
+    let prefix = unsafe { prefix_of::<WrappablePrefix, _>(wrappable.as_ptr()) };
+    // SAFETY: As above.
+    prefix.class_id().is_a(NodeClassId::Node) || unsafe { prefix.is_event_target_that_is_no_node() }
+}
+
+/// Whether the event target is a Window object.
+///
+/// # Safety
+///
+/// The event target must be live, and the call must be made on the main thread.
+#[inline(always)]
+pub unsafe fn event_target_is_window(this: &EventTargetCell) -> bool {
+    // SAFETY: Guaranteed by the caller.
+    let target = unsafe { event_target(this) };
+    target.core().flags() & EVENT_TARGET_IS_WINDOW != 0
+}
+
+/// Steps 4 and 5 of adding an event listener whose type is `event_type`, whose callback is the JS object `callback`,
+/// whose capture is `capture` and whose passive is `passive` to the event target, short of appending it: answers the
+/// listener's passive, set to the default passive value where it is null, if the target's event listener list does not
+/// contain an event listener whose type, callback and capture are those, and none if it does, which leaves the steps
+/// with nothing to do.
+/// https://dom.spec.whatwg.org/#add-an-event-listener
+///
+/// # Safety
+///
+/// The event target and the callback must be live, and the call must be made on the main thread.
+#[inline(always)]
+pub unsafe fn event_listener_to_append(
+    this: &EventTargetCell,
+    event_type: &ak::Utf16FlyString,
+    callback: NonNull<c_void>,
+    capture: bool,
+    passive: Option<bool>,
+) -> Option<bool> {
+    // SAFETY: Guaranteed by the caller.
+    let target = unsafe { event_target(this) };
+    let type_raw = event_type.raw_identity();
+    // NB: Step 4 sets the listener's passive before step 5 looks for a match, which only the type, callback and
+    //     capture of a listener decide, so the default is worked out only for a listener that is appended.
+    if contains_matching_event_listener(target, type_raw, callback, capture) {
+        return None;
+    }
+    Some(passive.unwrap_or_else(|| default_passive_value_of_type(type_raw, target)))
+}
+
+/// Step 2 of the removeEventListener() steps: if the event target's event listener list contains an event listener
+/// whose type is `event_type`, whose callback is the JS object `callback`, or null, and whose capture is `capture`,
+/// then removes an event listener with the target and that event listener.
+/// https://dom.spec.whatwg.org/#dom-eventtarget-removeeventlistener
+///
+/// # Safety
+///
+/// The event target, and the callback where it is not none, must be live, and the call must be made on the main
+/// thread.
+#[inline(always)]
+pub unsafe fn remove_event_listener(
+    this: &EventTargetCell,
+    event_type: &ak::Utf16FlyString,
+    callback: Option<NonNull<c_void>>,
+    capture: bool,
+) {
+    // SAFETY: Guaranteed by the caller.
+    let mut main_thread = unsafe { main_thread() };
+    // SAFETY: The event target is live.
+    let target = unsafe { EventTargetRef::from_cell(this, &main_thread) };
+    remove_matching_event_listener(
+        &mut main_thread,
+        target,
+        event_type.raw_identity(),
+        callback.map(callback_object_identity),
+        capture,
+    );
+}
+
+/// The event target, as the steps of a member of EventTarget hold it.
+///
+/// # Safety
+///
+/// The event target must be live, and the call must be made on the main thread.
+#[inline(always)]
+unsafe fn event_target(this: &EventTargetCell) -> EventTargetRef {
+    // SAFETY: Guaranteed by the caller.
+    let main_thread = unsafe { main_thread() };
+    // SAFETY: The event target is live.
+    unsafe { EventTargetRef::from_cell(this, &main_thread) }
 }
 
 /// The wrapper of the Bindings::Wrappable whose cell starts at `wrappable` in the main world, or none while it has
@@ -1547,33 +1652,59 @@ pub unsafe fn set_attribute_ns<E>(
     Ok(())
 }
 
-/// A content attribute of an element that an IDL attribute of Element reflects.
+/// The content attribute of an element that an IDL attribute reflects, whose namespace is null: the raw word of its
+/// interned local name, which lives for as long as the program does.
 #[derive(Clone, Copy)]
-pub enum ReflectedAttribute {
-    Id,
-    Class,
-    Slot,
-}
+pub struct ReflectedAttribute(usize);
 
 impl ReflectedAttribute {
-    /// The raw word of the interned local name of the content attribute.
+    /// The content attribute of a local name that is a short string, which is its own interned string, if it is one.
     #[inline(always)]
-    const fn local_name(self) -> usize {
-        const fn short(name: &str) -> usize {
-            match ak::utf16_short_string_raw(name) {
-                Some(raw) => raw,
-                None => panic!("the name of a reflected attribute is a short string"),
-            }
-        }
-        const ID: usize = short("id");
-        const CLASS: usize = short("class");
-        const SLOT: usize = short("slot");
-        match self {
-            Self::Id => ID,
-            Self::Class => CLASS,
-            Self::Slot => SLOT,
+    pub const fn short(local_name: &str) -> Option<Self> {
+        match ak::utf16_short_string_raw(local_name) {
+            Some(raw) => Some(Self(raw)),
+            None => None,
         }
     }
+
+    /// The content attribute of an interned local name, which is never released.
+    pub fn leak(local_name: ak::Utf16FlyString) -> Self {
+        let raw = local_name.raw_identity();
+        core::mem::forget(local_name);
+        Self(raw)
+    }
+
+    /// The raw word of the interned local name.
+    #[inline(always)]
+    pub const fn raw(self) -> usize {
+        self.0
+    }
+
+    /// # Safety
+    ///
+    /// `raw` must be the raw word of a ReflectedAttribute.
+    #[inline(always)]
+    pub const unsafe fn from_raw(raw: usize) -> Self {
+        Self(raw)
+    }
+
+    #[inline(always)]
+    fn local_name(self) -> BorrowedString {
+        // SAFETY: The interned local name lives for as long as the program does.
+        unsafe { BorrowedString::from_raw(self.0) }
+    }
+}
+
+/// The index of the element's content attribute `attribute` in its attribute list, if it has one: "get the content
+/// attribute", which gets an attribute given null, the local name and the element.
+/// https://html.spec.whatwg.org/multipage/common-dom-interfaces.html#reflecting-content-attributes-in-idl-attributes
+#[inline(always)]
+fn get_the_content_attribute(
+    main_thread: &mut MainThread<'_>,
+    element: NodeRef,
+    attribute: ReflectedAttribute,
+) -> Option<usize> {
+    get_an_attribute_by_namespace_and_local_name(main_thread, element, None, attribute.local_name())
 }
 
 /// The getter steps of an IDL attribute of type DOMString that reflects the element's content attribute `attribute`.
@@ -1590,12 +1721,48 @@ pub unsafe fn reflected_attribute(this: &NodeCell, attribute: ReflectedAttribute
     let element = unsafe { NodeRef::from_cell(this, &main_thread) };
     // 1. Let element be the result of running this's get the element.
     // 2. Let contentAttributeValue be the result of running this's get the content attribute.
-    // SAFETY: A short string owns no storage.
-    let local_name = unsafe { BorrowedString::from_raw(attribute.local_name()) };
-    let index = get_an_attribute_by_namespace_and_local_name(&mut main_thread, element, None, local_name);
+    let index = get_the_content_attribute(&mut main_thread, element, attribute);
     // 5. If contentAttributeValue is null, then return the empty string.
     // 6. Return contentAttributeValue.
     index.map_or_else(ak::Utf16String::default, |index| attribute_value_at(element, index))
+}
+
+/// Whether the element has its content attribute `attribute`, which the getter steps of a reflected IDL attribute of
+/// type boolean return.
+///
+/// # Safety
+///
+/// The node must be a live element, and the call must be made on the main thread.
+#[inline(always)]
+pub unsafe fn has_reflected_attribute(this: &NodeCell, attribute: ReflectedAttribute) -> bool {
+    // SAFETY: Guaranteed by the caller.
+    let mut main_thread = unsafe { main_thread() };
+    // SAFETY: The node is live.
+    let element = unsafe { NodeRef::from_cell(this, &main_thread) };
+    get_the_content_attribute(&mut main_thread, element, attribute).is_some()
+}
+
+/// Calls `callback` with the value of the element's content attribute `attribute`, if it has one, for the getter steps
+/// of a reflected IDL attribute that parse the value.
+///
+/// # Safety
+///
+/// The node must be a live element, and the call must be made on the main thread.
+#[inline(always)]
+pub unsafe fn with_reflected_attribute_value<R>(
+    this: &NodeCell,
+    attribute: ReflectedAttribute,
+    callback: impl FnOnce(Option<&StringField>) -> R,
+) -> R {
+    // SAFETY: Guaranteed by the caller.
+    let mut main_thread = unsafe { main_thread() };
+    // SAFETY: The node is live.
+    let element = unsafe { NodeRef::from_cell(this, &main_thread) };
+    let Some(index) = get_the_content_attribute(&mut main_thread, element, attribute) else {
+        return callback(None);
+    };
+    let core = element.element_core().expect("only an element has attributes");
+    callback(Some(core.attributes()[index].value()))
 }
 
 /// The setter steps of an IDL attribute of type DOMString that reflects the element's content attribute `attribute`,
@@ -1613,7 +1780,23 @@ pub unsafe fn set_reflected_attribute(this: &NodeCell, attribute: ReflectedAttri
     let element = unsafe { NodeRef::from_cell(this, &main_thread) };
     // If a reflected IDL attribute has the type DOMString, then its setter steps are to run this's set the content
     // attribute with the given value.
-    set_an_attribute_value(&mut main_thread, element, attribute.local_name(), value, 0, 0);
+    set_an_attribute_value(&mut main_thread, element, attribute.raw(), value, 0, 0);
+}
+
+/// "Delete the content attribute" `attribute` of the element, which removes an attribute given null, the local name
+/// and the element.
+/// https://html.spec.whatwg.org/multipage/common-dom-interfaces.html#reflecting-content-attributes-in-idl-attributes
+///
+/// # Safety
+///
+/// The node must be a live element, and the call must be made on the main thread.
+#[inline(always)]
+pub unsafe fn remove_reflected_attribute(this: &NodeCell, attribute: ReflectedAttribute) {
+    // SAFETY: Guaranteed by the caller.
+    let mut main_thread = unsafe { main_thread() };
+    // SAFETY: The node is live.
+    let element = unsafe { NodeRef::from_cell(this, &main_thread) };
+    remove_an_attribute_by_namespace_and_local_name(&mut main_thread, element, None, attribute.local_name());
 }
 
 /// The start of the cell of the element's NamedNodeMap, or none while it has none.

@@ -20,6 +20,7 @@
 
 use core::cell::Cell;
 use core::cell::UnsafeCell;
+use core::ffi::c_void;
 use core::marker::PhantomData;
 use core::marker::PhantomPinned;
 use core::mem::offset_of;
@@ -38,6 +39,7 @@ use super::event_target::EventTargetRef;
 use super::node::NodeCell;
 use super::node::compress;
 use super::node::decompress;
+use super::node::heap_region_base;
 use super::node_class::NodeClassId;
 use super::node_core::NodePointer;
 use super::node_ref::NodeRef;
@@ -535,13 +537,21 @@ pub(super) fn event_listener_list_changed(
 fn append_if_absent(target: EventTargetRef, listener: EventListenerRef) -> bool {
     let list = listener_list(&target).expect("C++ makes the data of a target it adds a listener to");
     let fields = listener.fields();
-    let (type_raw, capture) = (fields.type_raw(), fields.capture());
     if list
-        .position_of_match(type_raw, fields.callback_identity(), capture)
+        .position_of_match(fields.type_raw(), fields.callback_identity(), fields.capture())
         .is_some()
     {
         return false;
     }
+    append(target, list, listener);
+    true
+}
+
+/// Appends `listener`, which `list`, the event listener list of `target`, does not contain an event listener like, to
+/// the list, and records its type in the target's listener type summaries.
+fn append(target: EventTargetRef, list: &EventListenerList, listener: EventListenerRef) {
+    let fields = listener.fields();
+    let (type_raw, capture) = (fields.type_raw(), fields.capture());
     list.push(listener);
     let bit = event_type_summary_bit(type_raw);
     let core = target.core();
@@ -549,7 +559,67 @@ fn append_if_absent(target: EventTargetRef, listener: EventListenerRef) -> bool 
         true => core.set_listener_types(core.capture_listener_types() | bit, core.bubble_listener_types()),
         false => core.set_listener_types(core.capture_listener_types(), core.bubble_listener_types() | bit),
     }
-    true
+}
+
+/// Whether the event listener list of `target` contains an event listener whose type is the interned string whose raw
+/// word is `type_raw`, whose callback is the JS object `callback`, and whose capture is `capture`, as step 5 of adding
+/// an event listener asks.
+/// https://dom.spec.whatwg.org/#add-an-event-listener
+pub(super) fn contains_matching_event_listener(
+    target: EventTargetRef,
+    type_raw: usize,
+    callback: NonNull<c_void>,
+    capture: bool,
+) -> bool {
+    listener_list(&target).is_some_and(|list| {
+        list.position_of_match(type_raw, Some(callback_object_identity(callback)), capture)
+            .is_some()
+    })
+}
+
+/// The default passive value given the event type that is the interned string whose raw word is `type_raw` and
+/// `target`, for a listener added through the bindings.
+/// https://dom.spec.whatwg.org/#default-passive-value
+pub(super) fn default_passive_value_of_type(type_raw: usize, target: EventTargetRef) -> bool {
+    // SAFETY: The caller holds a reference to the interned string for the call.
+    default_passive_value(&unsafe { BorrowedString::from_raw(type_raw) }, target)
+}
+
+/// The identity of the JS object `callback` as the callback of a listener: its compressed pointer, as callbacks are
+/// compared.
+#[inline(always)]
+pub(super) fn callback_object_identity(callback: NonNull<c_void>) -> NonZeroU32 {
+    NonZeroU32::new(libgc_api::member::compress(
+        heap_region_base(),
+        callback.as_ptr().addr(),
+    ))
+    .expect("an object is in the heap region")
+}
+
+/// Removes the event listener of `target`'s event listener list whose type is the interned string whose raw word is
+/// `type_raw`, whose callback has the identity `callback`, or is null, and whose capture is `capture`, if there is
+/// one, as step 2 of the removeEventListener() steps does.
+/// https://dom.spec.whatwg.org/#dom-eventtarget-removeeventlistener
+pub(super) fn remove_matching_event_listener(
+    main_thread: &mut MainThread<'_>,
+    target: EventTargetRef,
+    type_raw: usize,
+    callback: Option<NonZeroU32>,
+    capture: bool,
+) {
+    let Some(list) = listener_list(&target) else {
+        return;
+    };
+    let Some(index) = list.position_of_match(type_raw, callback, capture) else {
+        return;
+    };
+    let listener = list.get(index);
+
+    // https://dom.spec.whatwg.org/#remove-an-event-listener
+    // 2. Set listener's removed to true and remove listener from eventTarget's event listener list.
+    listener.fields().set_removed();
+    remove_at(target, list, index);
+    event_listener_list_changed(main_thread, target, listener, false);
 }
 
 /// Step 2 of removing an event listener `listener` from `target`: sets listener's removed to true and removes it from
@@ -681,6 +751,32 @@ pub unsafe extern "C" fn rust_dom_add_an_event_listener(
     true
 }
 
+/// Appends the event listener `listener` to `target`'s event listener list, as step 5 of adding an event listener does,
+/// for DOM::EventTarget, where the bindings found that the list contains no event listener whose type, callback and
+/// capture are those of `listener`, and already ran steps 2 to 4.
+/// https://dom.spec.whatwg.org/#add-an-event-listener
+///
+/// # Safety
+///
+/// The target and the listener must be live, the target must have its data, and the call must be made on the main
+/// thread.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rust_dom_append_event_listener(target: &EventTargetCell, listener: &EventListenerCell) {
+    // SAFETY: Guaranteed by the caller.
+    let mut main_thread = unsafe { main_thread() };
+    // SAFETY: The target is live.
+    let target = unsafe { EventTargetRef::from_cell(target, &main_thread) };
+    let listener = EventListenerRef::from_cell(listener);
+    let list = listener_list(&target).expect("C++ makes the data of a target it adds a listener to");
+    debug_assert!({
+        let fields = listener.fields();
+        list.position_of_match(fields.type_raw(), fields.callback_identity(), fields.capture())
+            .is_none()
+    });
+    append(target, list, listener);
+    event_listener_list_changed(&mut main_thread, target, listener, true);
+}
+
 /// Step 2 of the removeEventListener() steps of DOM::EventTarget: if `target`'s event listener list contains an event
 /// listener whose type is the interned string whose raw word is `type_raw`, whose callback is `callback`, or null, and
 /// whose capture is `capture`, then removes an event listener with the target and that listener, but for the steps
@@ -701,21 +797,9 @@ pub unsafe extern "C" fn rust_dom_remove_matching_event_listener(
     let mut main_thread = unsafe { main_thread() };
     // SAFETY: The target is live.
     let target = unsafe { EventTargetRef::from_cell(target, &main_thread) };
-    let Some(list) = listener_list(&target) else {
-        return;
-    };
     // SAFETY: The callback is live.
     let callback = callback.map(|callback| unsafe { idl_event_listener_callback_identity(NonNull::from(callback)) });
-    let Some(index) = list.position_of_match(type_raw, callback, capture) else {
-        return;
-    };
-    let listener = list.get(index);
-
-    // https://dom.spec.whatwg.org/#remove-an-event-listener
-    // 2. Set listener's removed to true and remove listener from eventTarget's event listener list.
-    listener.fields().set_removed();
-    remove_at(target, list, index);
-    event_listener_list_changed(&mut main_thread, target, listener, false);
+    remove_matching_event_listener(&mut main_thread, target, type_raw, callback, capture);
 }
 
 /// Removes an event listener with `target` and `listener`, for DOM::EventTarget.
