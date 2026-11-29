@@ -46,6 +46,7 @@ use super::node::compress;
 use super::node::decompress;
 use super::node_class::NodeClassId;
 use super::node_core::DocumentCore;
+use super::node_core::DocumentFragmentCore;
 use super::node_core::DocumentTypeCore;
 use super::node_core::NodeCore;
 use super::node_core::NodeMember;
@@ -190,6 +191,14 @@ impl NodeRef {
             );
         }
         core::ptr::with_exposed_provenance(address)
+    }
+
+    /// The node's slot in the node directory, or 0 where it has none, see node_directory.rs.
+    #[inline(always)]
+    pub(super) fn node_directory_slot(&self) -> &Cell<u32> {
+        // SAFETY: Every node starts with a NodePrefix, which Node.h asserts, and the node is alive for as long as the
+        //         reference is held.
+        &unsafe { prefix_of::<NodePrefix, _>(self.pinned_cell()) }.node_directory_slot
     }
 
     /// The number of animations associated with the elements of the node's shadow-including inclusive subtree.
@@ -443,6 +452,28 @@ impl NodeRef {
         // SAFETY: Every slot is an HTML::HTMLSlotElement, which starts with an HTMLSlotElementPrefix, as
         //         HTMLSlotElement.cpp asserts.
         Some(&unsafe { prefix_of::<HTMLSlotElementPrefix, _>(self.pinned_cell()) }.core)
+    }
+
+    /// The prefix of an element, read for as long as the reference is borrowed, during which nothing may call into C++,
+    /// or none for a node that is no element.
+    #[inline(always)]
+    pub(super) fn element_prefix(&self) -> Option<&ElementPrefix> {
+        if !self.is_element() {
+            return None;
+        }
+        // SAFETY: Every element starts with an ElementPrefix, which Element.cpp asserts.
+        Some(unsafe { prefix_of::<ElementPrefix, _>(self.pinned_cell()) })
+    }
+
+    /// The core of a DocumentFragment node, read for as long as the reference is borrowed, during which nothing may call
+    /// into C++, or none for any other node.
+    #[inline(always)]
+    pub(super) fn document_fragment_core(&self) -> Option<&DocumentFragmentCore> {
+        if self.node_type() != NodeType::DOCUMENT_FRAGMENT_NODE {
+            return None;
+        }
+        // SAFETY: Every DocumentFragment starts with a DocumentFragmentPrefix, which DocumentFragment.cpp asserts.
+        Some(&unsafe { prefix_of::<DocumentFragmentPrefix, _>(self.pinned_cell()) }.core)
     }
 
     /// The core of a shadow root, read for as long as the reference is borrowed, during which nothing may call into

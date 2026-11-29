@@ -11,7 +11,6 @@
 #include <AK/AnyOf.h>
 #include <AK/HashTable.h>
 #include <AK/JsonObjectSerializer.h>
-#include <AK/NeverDestroyed.h>
 #include <AK/Utf16StringBuilder.h>
 #include <AK/Vector.h>
 #include <LibGC/DeferGC.h>
@@ -65,6 +64,7 @@
 #include <LibWeb/DOM/UserSelect.h>
 #include <LibWeb/DOM/XMLDocument.h>
 #include <LibWeb/Editing/EditingHistory.h>
+#include <LibWeb/HTML/CustomElements/CustomElementName.h>
 #include <LibWeb/HTML/CustomElements/CustomElementReactionNames.h>
 #include <LibWeb/HTML/CustomElements/CustomElementRegistry.h>
 #include <LibWeb/HTML/FormAssociatedElement.h>
@@ -148,76 +148,10 @@ static Utf16String generated_content_accessible_text(Element const& element, CSS
         arena->host(), element.style_node_id().value(), Layout::Node::encode_generated_for(pseudo_element)));
 }
 
-// Every node the style engine hears of gets an identity as it connects, so handing one out and
-// giving it up again are paid per element. The directory is a slab: an identity names a slot and
-// the generation the slot was at when it was handed out, so an identity outliving its node never
-// names the node that takes the slot next. Freed slots are taken again oldest first, which spreads
-// the generations over every slot, and an identity stays within what a JavaScript number holds
-// exactly, as the ones handed to devtools and WebDriver clients are read. Slot 0 names no node, so
-// a node holds 0 until it is named, and ends the list of free slots.
-static constexpr u32 max_node_directory_generation = (1u << 21) - 1;
-
-struct NodeDirectorySlot {
-    GC::Weak<Node> node;
-    u32 generation { 0 };
-    // The free slot freed after this one, while this one is free.
-    u32 next_free { 0 };
-};
-
-static Vector<NodeDirectorySlot>& node_directory()
-{
-    static NeverDestroyed<Vector<NodeDirectorySlot>> directory { Vector<NodeDirectorySlot> { NodeDirectorySlot {} } };
-    return *directory;
-}
-
-// The ends of the list of free slots, oldest first.
-static u32 s_oldest_free_node_directory_slot;
-static u32 s_newest_free_node_directory_slot;
-
-static u32 allocate_node_directory_slot(Node& node)
-{
-    auto& directory = node_directory();
-    u32 index = s_oldest_free_node_directory_slot;
-    if (index != 0) {
-        s_oldest_free_node_directory_slot = directory[index].next_free;
-        if (s_oldest_free_node_directory_slot == 0)
-            s_newest_free_node_directory_slot = 0;
-    } else {
-        index = directory.size();
-        directory.append({});
-    }
-    auto& slot = directory[index];
-    // A generation is never zero, so neither is an identity.
-    slot.generation = (slot.generation % max_node_directory_generation) + 1;
-    slot.node = &node;
-    return index;
-}
-
-static UniqueNodeID unique_id_of_node_directory_slot(u32 index)
-{
-    return (static_cast<i64>(node_directory()[index].generation) << 32) | index;
-}
-
-static void free_node_directory_slot(u32 index)
-{
-    auto& directory = node_directory();
-    directory[index].node = nullptr;
-    directory[index].next_free = 0;
-    if (s_newest_free_node_directory_slot != 0)
-        directory[s_newest_free_node_directory_slot].next_free = index;
-    else
-        s_oldest_free_node_directory_slot = index;
-    s_newest_free_node_directory_slot = index;
-}
-
 Node* Node::from_unique_id(UniqueNodeID unique_id)
 {
-    auto index = static_cast<u32>(unique_id.value() & 0xffffffff);
-    auto generation = static_cast<u32>(unique_id.value() >> 32);
-    auto const& directory = node_directory();
-    if (index >= directory.size() || directory[index].generation != generation)
-        return nullptr;
-    return directory[index].node.ptr().ptr();
+    // NB: libweb_rust keeps the node directory, see Rust/src/dom/node_directory.rs.
+    return RustFFI::rust_dom_node_from_unique_id(unique_id.value());
 }
 
 Node::Node(VtableProbe)
@@ -322,14 +256,13 @@ void Node::finalize()
 {
     Base::finalize();
     if (m_node_directory_slot)
-        free_node_directory_slot(m_node_directory_slot);
+        RustFFI::rust_dom_free_node_directory_slot(this);
 }
 
 UniqueNodeID Node::unique_id() const
 {
-    if (!m_node_directory_slot)
-        m_node_directory_slot = allocate_node_directory_slot(const_cast<Node&>(*this));
-    return unique_id_of_node_directory_slot(m_node_directory_slot);
+    // NB: libweb_rust keeps the node directory, see Rust/src/dom/node_directory.rs.
+    return RustFFI::rust_dom_node_unique_id(this);
 }
 
 Optional<String> Node::webdriver_node_id() const
@@ -794,15 +727,6 @@ WebIDL::ExceptionOr<GC::Ref<Node>> Node::replace_child(GC::Ref<Node> node, GC::R
     return child;
 }
 
-// The C++ state of cloning a node, which libweb_rust's "clone a node" (see Rust/src/dom/clone.rs) hands to each of its
-// callbacks. It lives in the frame of Node::clone_node(), below the Rust code.
-struct CloneScope {
-    GC::Ref<Document> document;
-    GC::Ptr<HTML::CustomElementRegistry> fallback_registry;
-    // The exception a callback threw, which ends the clone.
-    Optional<WebIDL::Exception> exception;
-};
-
 // https://dom.spec.whatwg.org/#concept-node-clone
 WebIDL::ExceptionOr<GC::Ref<Node>> Node::clone_node(GC::Ptr<Document> document, bool subtree, GC::Ptr<Node> parent, GC::Ptr<HTML::CustomElementRegistry> fallback_registry) const
 {
@@ -817,7 +741,7 @@ WebIDL::ExceptionOr<GC::Ref<Node>> Node::clone_node(GC::Ptr<Document> document, 
 
     // NB: libweb_rust runs the rest, see Rust/src/dom/clone.rs. The list holds the nodes whose children it clones,
     //     and their copies.
-    CloneScope scope { .document = *document, .fallback_registry = fallback_registry, .exception = {} };
+    CloneScope scope { .fallback_registry = fallback_registry, .exception = {} };
     RootedNodeList copies;
     GC::Ptr<Node> copy;
     TRY(throw_if_not_valid(RustFFI::rust_dom_clone_a_node(this, document.ptr(), subtree, parent.ptr(), &scope, fallback_registry != nullptr, &copies.core(), &copy)));
@@ -3045,17 +2969,9 @@ public:
     }
 
     // https://dom.spec.whatwg.org/#concept-node-insert
-    template<RustFFI::InsertionKind kind>
-    static void inserted_into_children(Node* parent, Node* node, bool* any_node_has_post_connection_steps)
+    // NB: Only the DOM's insertions into a connected parent call this, see Rust/src/dom/insert.rs.
+    static void inserted_into_connected_children(Node* parent, Node* node, bool* any_node_has_post_connection_steps)
     {
-        // NB: The parser's insertions leave out the style engine's records, see RustFFI::InsertionKind::Parser.
-        if constexpr (kind == RustFFI::InsertionKind::Parser) {
-            // 7. For each shadow-including inclusive descendant inclusiveDescendant of node, in shadow-including tree
-            //    order:
-            RustFFI::rust_dom_run_parser_insertion_steps(node, any_node_has_post_connection_steps);
-            return;
-        }
-
         // And a subtree holding the focused or hovered node brings `:focus-within` and `:hover` to
         // the chain it lands under.
         CSS::Invalidation::invalidate_style_after_subtree_place_changed(*node, nullptr);
@@ -3316,9 +3232,9 @@ public:
     }
 
     // https://dom.spec.whatwg.org/#clone-a-single-node
-    static bool clone_single_node(CloneScope* scope, Node* node, bool uses_fallback_registry, bool subtree, GC::Ptr<Node>* copy)
+    static bool clone_single_node(CloneScope* scope, Node* document, Node* node, bool uses_fallback_registry, bool subtree, GC::Ptr<Node>* copy)
     {
-        auto result = node->clone_single_node(scope->document, uses_fallback_registry ? scope->fallback_registry : nullptr);
+        auto result = node->clone_single_node(as<Document>(*document), uses_fallback_registry ? scope->fallback_registry : nullptr);
         if (result.is_error()) {
             scope->exception = result.release_error();
             return false;
@@ -3371,8 +3287,9 @@ public:
 
         // 3. If shadowRootRegistry is a global custom element registry, then set shadowRootRegistry to document’s
         //    effective global custom element registry.
+        // NB: The copy's node document is document.
         if (is_a_global_custom_element_registry(shadow_root_registry))
-            shadow_root_registry = scope->document->effective_global_custom_element_registry();
+            shadow_root_registry = copy_element.document().effective_global_custom_element_registry();
 
         // 4. Attach a shadow root with copy, node’s shadow root’s mode, true, node’s shadow root’s serializable,
         //    node’s shadow root’s delegates focus, node’s shadow root’s slot assignment, and shadowRootRegistry.
@@ -3466,6 +3383,29 @@ public:
     static void ensure_rare_data(Node* node)
     {
         (void)node->ensure_rare_data();
+    }
+
+    // https://dom.spec.whatwg.org/#concept-attach-a-shadow-root
+    static bool custom_element_definition_disables_shadow(Node* node)
+    {
+        auto& element = static_cast<Element&>(*node);
+
+        // 3. If element’s local name is a valid custom element name, or element’s is value is not null:
+        if (!HTML::is_valid_custom_element_name(element.local_name()) && !element.is_value().has_value())
+            return false;
+
+        // 1. Let definition be the result of looking up a custom element definition given element’s custom element
+        //    registry, its namespace, its local name, and its is value.
+        auto definition = HTML::look_up_a_custom_element_definition(element.custom_element_registry(), element.namespace_uri(), element.local_name(), element.is_value());
+
+        // 2. If definition is non-null and definition’s disable shadow is true, then throw a "NotSupportedError"
+        //    DOMException.
+        return definition && definition->disable_shadow();
+    }
+
+    static void construct_shadow_root(Node* shadow_root)
+    {
+        (void)GC::CellConstructionHook<ShadowRoot>::construct_payload(*shadow_root);
     }
 
     static Utf16FlyString const& mutation_record_type(RustFFI::MutationRecordType type)
@@ -3577,7 +3517,6 @@ public:
 
 template<RustFFI::InsertionKind kind>
 static constexpr RustFFI::InsertionHooks s_rust_insertion_hooks {
-    .inserted_into_children = RustDOMHooks::inserted_into_children<kind>,
     .run_insertion_steps = RustDOMHooks::run_insertion_steps<kind>,
     .end_insertion = RustDOMHooks::end_insertion<kind>,
 };
@@ -3586,6 +3525,7 @@ static constexpr RustFFI::DomHooks s_rust_dom_hooks {
     .insertion = s_rust_insertion_hooks<RustFFI::InsertionKind::Dom>,
     .parser_insertion = s_rust_insertion_hooks<RustFFI::InsertionKind::Parser>,
     .begin_insertion = RustDOMHooks::begin_insertion,
+    .inserted_into_connected_children = RustDOMHooks::inserted_into_connected_children,
     .run_post_connection_steps = RustDOMHooks::run_post_connection_steps,
     .schedule_list_item_renumbering = RustDOMHooks::schedule_list_item_renumbering,
     .begin_removing_all_children = RustDOMHooks::begin_removing_all_children,
@@ -3612,6 +3552,7 @@ static constexpr RustFFI::DomHooks s_rust_dom_hooks {
         .shadow_root_needs_slot_assignment = RustDOMHooks::shadow_root_needs_slot_assignment,
     },
     .live_range_boundary_points_set = RustDOMHooks::live_range_boundary_points_set,
+    .range_boundary_points_set = RustRangeHooks::range_boundary_points_set,
     .call_node_filter = RustDOMHooks::call_node_filter,
     .collection_filter_matches = RustDOMHooks::collection_filter_matches,
     .ensure_rare_data = RustDOMHooks::ensure_rare_data,
@@ -3623,6 +3564,8 @@ static constexpr RustFFI::DomHooks s_rust_dom_hooks {
     .trusted_types_compliant_attribute_value = RustAttributeHooks::trusted_types_compliant_attribute_value,
     .character_data_replaced = RustCharacterDataHooks::character_data_replaced,
     .selection_range = RustCharacterDataHooks::selection_range,
+    .custom_element_definition_disables_shadow = RustDOMHooks::custom_element_definition_disables_shadow,
+    .construct_shadow_root = RustDOMHooks::construct_shadow_root,
 };
 
 static struct RustDOMHooksRegistration {

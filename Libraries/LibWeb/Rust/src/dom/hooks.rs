@@ -28,6 +28,8 @@ use super::node_ref::RawNodeRef;
 use super::node_ref::RawNullableNodeRef;
 use super::qualified_name::QualifiedNameImpl;
 use super::range::RangeCell;
+use super::steps::children_changed_steps_do_nothing;
+use super::steps::element_has_list_owner;
 use super::traversal::NodeFilterCall;
 use crate::stage::MainThread;
 
@@ -105,8 +107,8 @@ pub struct MoveScope {
 }
 
 /// What the C++ side of cloning a node keeps across the clone, opaque to Rust: DOM::CloneScope, which lives in the C++
-/// frame below the Rust code that clones the node. It holds the document and the fallback registry the copies are made
-/// with, and the exception a callback threw.
+/// frame below the Rust code that clones the node. It holds the fallback registry the copies are made with, and the
+/// exception a callback threw.
 #[repr(C)]
 pub struct CloneScope {
     _private: [u8; 0],
@@ -129,6 +131,7 @@ pub struct CloneHooks {
     /// See [`clone_single_node`].
     pub clone_single_node: unsafe extern "C" fn(
         scope: &mut CloneScope,
+        document: RawNodeRef,
         node: RawNodeRef,
         uses_fallback_registry: bool,
         subtree: bool,
@@ -207,9 +210,6 @@ pub const SLOT_CHANGE_INVALIDATE: u8 = 1 << 2;
 /// The callbacks of one kind of insertion, see InsertionKind.
 #[repr(C)]
 pub struct InsertionHooks {
-    /// See [`inserted_into_children`].
-    pub inserted_into_children:
-        unsafe extern "C" fn(parent: RawNodeRef, node: RawNodeRef, any_node_has_post_connection_steps: &mut bool),
     /// See [`run_insertion_steps`].
     pub run_insertion_steps: unsafe extern "C" fn(node: RawNodeRef),
     /// See [`end_insertion`].
@@ -226,6 +226,9 @@ pub struct DomHooks {
     pub parser_insertion: InsertionHooks,
     /// See [`begin_insertion`].
     pub begin_insertion: unsafe extern "C" fn(parent: RawNodeRef, node: RawNullableNodeRef),
+    /// See [`inserted_into_connected_children`].
+    pub inserted_into_connected_children:
+        unsafe extern "C" fn(parent: RawNodeRef, node: RawNodeRef, any_node_has_post_connection_steps: &mut bool),
     /// See [`run_post_connection_steps`].
     pub run_post_connection_steps: unsafe extern "C" fn(nodes: ak::Span<'_, NodeRef>),
     /// See [`schedule_list_item_renumbering`].
@@ -270,6 +273,8 @@ pub struct DomHooks {
     pub slots: SlotHooks,
     /// See [`live_range_boundary_points_set`].
     pub live_range_boundary_points_set: unsafe extern "C" fn(document: RawNodeRef),
+    /// See [`range_boundary_points_set`].
+    pub range_boundary_points_set: unsafe extern "C" fn(range: NonNull<RangeCell>),
     /// See [`call_node_filter`].
     pub call_node_filter: unsafe extern "C" fn(filter: *const c_void, node: RawNodeRef) -> NodeFilterCall,
     /// See [`collection_filter_matches`].
@@ -332,6 +337,10 @@ pub struct DomHooks {
     ),
     /// The range of the document's selection, or null. Runs no script.
     pub selection_range: unsafe extern "C" fn(document: RawNodeRef) -> Option<NonNull<RangeCell>>,
+    /// See [`custom_element_definition_disables_shadow`].
+    pub custom_element_definition_disables_shadow: unsafe extern "C" fn(element: RawNodeRef) -> bool,
+    /// See [`construct_shadow_root`].
+    pub construct_shadow_root: unsafe extern "C" fn(shadow_root: RawNodeRef),
 }
 
 // What the character_data_replaced hook runs, a bit each in its steps byte.
@@ -385,6 +394,14 @@ fn insertion_hooks<I: Inserter>(main_thread: &mut MainThread<'_>) -> &'static In
     }
 }
 
+/// Whether `document` has an editing history to tell of a mutation, or its style engine may have deferred a style change
+/// event to consume before one.
+#[inline(always)]
+fn document_has_editing_history_or_deferred_style_change_event(document: NodeRef) -> bool {
+    document.document_core().flags() & DOCUMENT_HAS_EDITING_HISTORY != 0
+        || document.document_core().may_have_deferred_style_change_event()
+}
+
 #[inline]
 fn hooks(_main_thread: &mut MainThread<'_>) -> &'static DomHooks {
     // SAFETY: Nothing writes the table after the first node exists, see RegisteredHooks.
@@ -415,15 +432,11 @@ pub unsafe extern "C" fn rust_dom_register_hooks(hooks: &'static DomHooks) {
 pub(crate) fn begin_insertion(main_thread: &mut MainThread<'_>, parent: NodeRef, node: Option<NodeRef>) {
     // OPTIMIZATION: The document flags tell when there is neither an editing history to tell nor a deferred style
     //               change event to consume.
-    let has_work = |document: NodeRef| {
-        document.document_core().flags() & DOCUMENT_HAS_EDITING_HISTORY != 0
-            || document.document_core().may_have_deferred_style_change_event()
-    };
     let parent_document = parent.document();
     let node_document = node
         .map(|node| node.document())
         .filter(|&document| document != parent_document);
-    if !has_work(parent_document)
+    if !document_has_editing_history_or_deferred_style_change_event(parent_document)
         && !node_document.is_some_and(|document| document.document_core().may_have_deferred_style_change_event())
     {
         return;
@@ -455,13 +468,14 @@ pub(crate) fn schedule_list_item_renumbering(main_thread: &mut MainThread<'_>, n
     unsafe { (hooks(main_thread).schedule_list_item_renumbering)(ak::Span::new(nodes)) }
 }
 
-/// What inserting nodes does for `node` after steps 7.2 to 7.6, which have inserted it into `parent`'s children, or not
-/// where `parent` does not allow it: records the arrival of the subtree for the style engine, and runs step 7.7 through
+/// What the DOM's insertions do for `node` after steps 7.2 to 7.6, which have inserted it into the children of `parent`,
+/// which is connected, or not where `parent` does not allow it: brings the state of the focused area to the ancestors
+/// of a subtree that holds it, records the arrival of the subtree for the style engine, and runs step 7.7 through
 /// rust_dom_run_insertion_steps(), inside a C++ scope that serves the insertion steps of the subtree.
 ///
 /// Can run script, allocate and change the tree.
 #[inline]
-pub(crate) fn inserted_into_children<I: Inserter>(
+pub(crate) fn inserted_into_connected_children(
     main_thread: &mut MainThread<'_>,
     parent: NodeRef,
     node: NodeRef,
@@ -469,7 +483,7 @@ pub(crate) fn inserted_into_children<I: Inserter>(
 ) {
     // SAFETY: The callback is called on the main thread with live nodes.
     unsafe {
-        (insertion_hooks::<I>(main_thread).inserted_into_children)(parent, node, any_node_has_post_connection_steps);
+        (hooks(main_thread).inserted_into_connected_children)(parent, node, any_node_has_post_connection_steps);
     }
 }
 
@@ -493,6 +507,13 @@ pub(crate) fn end_insertion<I: Inserter>(
     node: NodeRef,
     nodes: &[NodeRef],
 ) {
+    // OPTIMIZATION: The callback runs the children changed steps, which can have nothing to do, see
+    //               children_changed_steps_do_nothing(). For the DOM's insertions, it then marks the layout tree for
+    //               a parent that is connected, which it checks after those steps. A parent that is not connected
+    //               before them stays so where they do nothing.
+    if !(I::KIND == InsertionKind::Dom && parent.is_connected()) && children_changed_steps_do_nothing(parent) {
+        return;
+    }
     // SAFETY: The callback is called on the main thread with live nodes, which the caller roots.
     unsafe { (insertion_hooks::<I>(main_thread).end_insertion)(parent, node, ak::Span::new(nodes)) }
 }
@@ -504,6 +525,15 @@ pub(crate) fn end_insertion<I: Inserter>(
 /// Allocates. Runs no script, and leaves the tree as it is.
 #[inline]
 pub(crate) fn begin_removing_all_children(main_thread: &mut MainThread<'_>, parent: NodeRef) -> ChildrenRemoval {
+    // OPTIMIZATION: The callback tells the editing history, which only a document with one has, consumes the deferred
+    //               style change event, which only a document whose style engine may have deferred one has, and finds
+    //               whether a child holds the focused area of the document, which is connected.
+    if !parent.is_connected() && !document_has_editing_history_or_deferred_style_change_event(parent.document()) {
+        return ChildrenRemoval {
+            a_child_holds_a_propagating_state_source: false,
+            list_owner_renumber_scheduled: false,
+        };
+    }
     // SAFETY: The callback is called on the main thread with a live node.
     unsafe { (hooks(main_thread).begin_removing_all_children)(parent) }
 }
@@ -514,6 +544,10 @@ pub(crate) fn begin_removing_all_children(main_thread: &mut MainThread<'_>, pare
 /// Can run script, allocate and change the tree.
 #[inline]
 pub(crate) fn end_removing_all_children(main_thread: &mut MainThread<'_>, parent: NodeRef) {
+    // OPTIMIZATION: The children changed steps can have nothing to do, see children_changed_steps_do_nothing().
+    if children_changed_steps_do_nothing(parent) {
+        return;
+    }
     // SAFETY: The callback is called on the main thread with a live node.
     unsafe { (hooks(main_thread).end_removing_all_children)(parent) }
 }
@@ -534,6 +568,26 @@ pub(crate) fn prepare_removal(
     parent: NodeRef,
     children_removal: Option<&mut ChildrenRemoval>,
 ) -> RemovalFacts {
+    // OPTIMIZATION: What the callback does, and when it does it:
+    //               - For a node removed on its own, it tells the editing history, which only a document with one
+    //                 has, and consumes the deferred style change event, which only a document whose style engine may
+    //                 have deferred one has.
+    //               - It tells the page of the removal of a connected node, and reports the removal of a node the style
+    //                 engine tracks, which is connected, to layout and the style engine.
+    //               - It finds whether the subtree holds the focused area of the document, which is connected.
+    //               - It schedules the renumbering of the list of an element's list owner, which an element without
+    //                 one has none of, see element_has_list_owner().
+    //               Where it does none of that, the facts it answers are all false.
+    if !node.is_connected()
+        && (children_removal.is_some() || !document_has_editing_history_or_deferred_style_change_event(node.document()))
+        && !element_has_list_owner(node)
+    {
+        return RemovalFacts {
+            was_connected: false,
+            was_tracked_by_style_engine: false,
+            holds_a_propagating_state_source: false,
+        };
+    }
     // SAFETY: The callback is called on the main thread with live nodes.
     unsafe { (hooks(main_thread).prepare_removal)(node, parent, children_removal) }
 }
@@ -567,6 +621,10 @@ pub(crate) fn finish_removal(
     parent: NodeRef,
     old_previous_sibling: Option<NodeRef>,
 ) {
+    // OPTIMIZATION: The children changed steps can have nothing to do, see children_changed_steps_do_nothing().
+    if children_changed_steps_do_nothing(parent) {
+        return;
+    }
     // SAFETY: The callback is called on the main thread with live nodes.
     unsafe { (hooks(main_thread).finish_removal)(node, parent, old_previous_sibling.into()) }
 }
@@ -715,6 +773,16 @@ pub(crate) fn live_range_boundary_points_set(main_thread: &mut MainThread<'_>, d
     unsafe { (hooks(main_thread).live_range_boundary_points_set)(document) }
 }
 
+/// Tells the owner document, the selection and the highlights of `range` that a range method has set its start or end,
+/// as setting them through the range's methods does.
+///
+/// Allocates. Runs no script, and leaves the tree as it is.
+#[inline]
+pub(crate) fn range_boundary_points_set(main_thread: &mut MainThread<'_>, range: NonNull<RangeCell>) {
+    // SAFETY: The callback is called on the main thread with a live range.
+    unsafe { (hooks(main_thread).range_boundary_points_set)(range) }
+}
+
 /// Calls `filter`, a DOM::TraversalFilter, with `node`: the user object operation "acceptNode" of a traverser's
 /// filter, step 6 of filtering. Answers the result, or that it threw, in which case C++ keeps the exception.
 /// https://dom.spec.whatwg.org/#concept-node-filter
@@ -834,8 +902,8 @@ pub(crate) fn transient_registered_observer_added(
     unsafe { (hooks(main_thread).transient_registered_observer_added)(observer, node) }
 }
 
-/// Steps 1 to 4 and 6 of cloning a single node `node` with the document and, where `uses_fallback_registry` says so,
-/// the fallback registry of `scope`: makes the copy, and gives it the state of `node` that its interface has but for an
+/// Steps 1 to 4 and 6 of cloning a single node `node` with `document` and, where `uses_fallback_registry` says so, the
+/// fallback registry of `scope`: makes the copy, and gives it the state of `node` that its interface has but for an
 /// element's attributes, which the caller copies. For a node that is no element, also runs the cloning steps of
 /// cloning a node with `subtree`, step 3 of it. Answers the copy, or none where a step threw, whose exception `scope`
 /// then holds.
@@ -848,14 +916,22 @@ pub(crate) fn transient_registered_observer_added(
 pub(crate) fn clone_single_node(
     main_thread: &mut MainThread<'_>,
     scope: &mut CloneScope,
+    document: NodeRef,
     node: NodeRef,
     uses_fallback_registry: bool,
     subtree: bool,
 ) -> Option<NodeRef> {
     let mut copy = NullableNodeRef::from(None);
-    // SAFETY: The callback is called on the main thread with a live node and the scope of the clone.
+    // SAFETY: The callback is called on the main thread with live nodes and the scope of the clone.
     let ok = unsafe {
-        (hooks(main_thread).cloning.clone_single_node)(scope, node, uses_fallback_registry, subtree, &mut copy)
+        (hooks(main_thread).cloning.clone_single_node)(
+            scope,
+            document,
+            node,
+            uses_fallback_registry,
+            subtree,
+            &mut copy,
+        )
     };
     ok.then(|| Option::from(copy).expect("a callback that does not throw makes a copy"))
 }
@@ -1007,4 +1083,26 @@ pub(crate) fn character_data_replaced(
 pub(crate) fn selection_range(main_thread: &mut MainThread<'_>, document: NodeRef) -> Option<NonNull<RangeCell>> {
     // SAFETY: The callback is called on the main thread with a live document.
     unsafe { (hooks(main_thread).selection_range)(document) }
+}
+
+/// Whether `element`'s local name is a valid custom element name, or its is value is not null, and the custom element
+/// definition that looking one up given its custom element registry, its namespace, its local name and its is value
+/// finds is non-null and disables shadow, as step 3 of attaching a shadow root asks.
+/// https://dom.spec.whatwg.org/#concept-attach-a-shadow-root
+///
+/// Runs no script, and leaves the tree as it is.
+#[inline]
+pub(crate) fn custom_element_definition_disables_shadow(main_thread: &mut MainThread<'_>, element: NodeRef) -> bool {
+    // SAFETY: The callback is called on the main thread with a live element.
+    unsafe { (hooks(main_thread).custom_element_definition_disables_shadow)(element) }
+}
+
+/// Has C++ construct the payload of the new shadow root `shadow_root`, whose prefix Rust made, as DOM::ShadowRoot's
+/// constructor does.
+///
+/// Allocates, runs no script, and leaves the tree as it is.
+#[inline]
+pub(crate) fn construct_shadow_root(main_thread: &mut MainThread<'_>, shadow_root: NodeRef) {
+    // SAFETY: The callback is called on the main thread with a live shadow root, whose payload nothing constructed.
+    unsafe { (hooks(main_thread).construct_shadow_root)(shadow_root) }
 }
