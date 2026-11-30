@@ -2568,9 +2568,90 @@ struct NodeClass {
     last_descendant: usize,
     /// Whether the class is a class of elements, whose objects libweb_rust defines (see src/dom/element_objects.rs).
     rust_owned: bool,
-    /// For a class of elements that adds nothing to its layout class, whose C++ class is the header-only shell that
-    /// generate_element_shells() writes: whether the class has an IDL interface of its own.
+    /// For a class of elements that adds nothing to the class it derives from, whose C++ class is the header-only shell
+    /// that generate_element_shells() writes: whether the class has an IDL interface of its own.
     shell: Option<ShellInterface>,
+    /// The steps that Rust has for the class, which its shell forwards to.
+    forwarded_steps: Vec<ForwardedStep>,
+}
+
+/// A step of a class of elements that Rust has, which its shell forwards to from its override of the C++ virtual
+/// function that runs the step, after that of its base class, or for activation behavior, which the dispatch in
+/// libweb_rust runs itself, which the shell says it has. DOM/NodeClasses.json names those of a shell after its kind, as
+/// in ["shell", "insertion steps"].
+#[derive(Clone, Copy, PartialEq)]
+enum ForwardedStep {
+    Insertion,
+    Removing,
+    Moving,
+    ChildrenChanged,
+    ActivationBehavior,
+}
+
+impl ForwardedStep {
+    fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "insertion steps" => Some(Self::Insertion),
+            "removing steps" => Some(Self::Removing),
+            "moving steps" => Some(Self::Moving),
+            "children changed steps" => Some(Self::ChildrenChanged),
+            "activation behavior" => Some(Self::ActivationBehavior),
+            _ => None,
+        }
+    }
+
+    /// The name of the step's NODE_CLASS_HAS_* bit in libweb_rust.
+    fn bit(self) -> &'static str {
+        match self {
+            Self::Insertion => "NODE_CLASS_HAS_INSERTION_STEPS",
+            Self::Removing => "NODE_CLASS_HAS_REMOVING_STEPS",
+            Self::Moving => "NODE_CLASS_HAS_MOVING_STEPS",
+            Self::ChildrenChanged => "NODE_CLASS_HAS_CHILDREN_CHANGED_STEPS",
+            Self::ActivationBehavior => "NODE_CLASS_HAS_ACTIVATION_BEHAVIOR",
+        }
+    }
+
+    /// The override of the step's C++ virtual function in a shell, which forwards to the step in Rust.
+    fn forwarder(self) -> &'static str {
+        match self {
+            Self::Insertion => {
+                "    virtual void inserted() override\n    \
+                 {\n        \
+                 Base::inserted();\n        \
+                 DOM::RustFFI::rust_dom_run_class_insertion_steps(this);\n    \
+                 }\n"
+            }
+            Self::Removing => {
+                "    virtual void removed_from(IsSubtreeRoot is_subtree_root, Node* old_ancestor, Node& old_root) override\n    \
+                 {\n        \
+                 Base::removed_from(is_subtree_root, old_ancestor, old_root);\n        \
+                 DOM::RustFFI::rust_dom_run_class_removing_steps(this, is_subtree_root, old_ancestor, &old_root);\n    \
+                 }\n"
+            }
+            Self::Moving => {
+                "    virtual void moved_from(IsSubtreeRoot is_subtree_root, GC::Ptr<Node> old_ancestor) override\n    \
+                 {\n        \
+                 Base::moved_from(is_subtree_root, old_ancestor);\n        \
+                 DOM::RustFFI::rust_dom_run_class_moving_steps(this, is_subtree_root, old_ancestor.ptr());\n    \
+                 }\n"
+            }
+            Self::ChildrenChanged => {
+                "    virtual void children_changed(ChildrenChangedMetadata const& metadata) override\n    \
+                 {\n        \
+                 Base::children_changed(metadata);\n        \
+                 DOM::RustFFI::rust_dom_run_class_children_changed_steps(this);\n    \
+                 }\n"
+            }
+            // NB: Only the C++ callers of has_activation_behavior() reach this, as the dispatch in libweb_rust runs the
+            //     activation behavior that Rust has without asking C++.
+            Self::ActivationBehavior => {
+                "    virtual bool has_activation_behavior() const override\n    \
+                 {\n        \
+                 return true;\n    \
+                 }\n"
+            }
+        }
+    }
 }
 
 /// Whether the shell of a class of elements has an IDL interface of its own, which DOM/NodeClasses.json says by listing
@@ -2600,10 +2681,30 @@ fn collect_node_classes(
             return Err(format!("DOM/NodeClasses.json lists {name} twice").into());
         }
         let empty = serde_json::Map::new();
-        let (subclasses, shell) = match subclasses {
-            serde_json::Value::Object(subclasses) => (subclasses, None),
-            serde_json::Value::String(kind) if kind == "shell" => (&empty, Some(ShellInterface::Idl)),
-            serde_json::Value::String(kind) if kind == "non-IDL shell" => (&empty, Some(ShellInterface::NonIdl)),
+        let shell_kind = |kind: &str| match kind {
+            "shell" => Some(ShellInterface::Idl),
+            "non-IDL shell" => Some(ShellInterface::NonIdl),
+            _ => None,
+        };
+        let (subclasses, shell, forwarded_steps) = match subclasses {
+            serde_json::Value::Object(subclasses) => (subclasses, None, Vec::new()),
+            serde_json::Value::String(kind) if shell_kind(kind).is_some() => (&empty, shell_kind(kind), Vec::new()),
+            serde_json::Value::Array(entries)
+                if entries
+                    .first()
+                    .and_then(|kind| kind.as_str())
+                    .and_then(shell_kind)
+                    .is_some() =>
+            {
+                let steps = entries[1..]
+                    .iter()
+                    .map(|step| step.as_str().and_then(ForwardedStep::from_name))
+                    .collect::<Option<Vec<_>>>()
+                    .ok_or_else(|| {
+                        format!("{qualified_name} in DOM/NodeClasses.json names a step that a shell cannot forward to")
+                    })?;
+                (&empty, entries[0].as_str().and_then(shell_kind), steps)
+            }
             _ => {
                 return Err(format!(
                     "{qualified_name} in DOM/NodeClasses.json lists neither its subclasses nor \"shell\" or \"non-IDL shell\""
@@ -2620,6 +2721,7 @@ fn collect_node_classes(
             last_descendant: index,
             rust_owned,
             shell,
+            forwarded_steps,
         });
         collect_node_classes(subclasses, Some(index), list)?;
         list[index].last_descendant = list.len() - 1;
@@ -2711,6 +2813,19 @@ fn generate_node_classes(manifest_dir: &Path, out_dir: &Path) -> Result<(), Box<
             None => rust.push_str(", u8::MAX"),
         }
     }
+    rust.push_str("];\n\n");
+    rust.push_str(
+        "/// The NODE_CLASS_HAS_* bits of the steps that the shell of each class forwards to in Rust, by the class's id.\n\
+         pub const SHELL_FORWARDED_STEPS: [u16; NODE_CLASS_ID_COUNT] = [0",
+    );
+    for class in &classes {
+        let bits: Vec<&str> = class.forwarded_steps.iter().map(|step| step.bit()).collect();
+        if bits.is_empty() {
+            rust.push_str(", 0");
+        } else {
+            write!(rust, ", {}", bits.join(" | "))?;
+        }
+    }
     rust.push_str("];\n");
     std::fs::write(out_dir.join("node_classes_generated.rs"), rust)?;
 
@@ -2770,20 +2885,25 @@ fn generate_node_classes(manifest_dir: &Path, out_dir: &Path) -> Result<(), Box<
     generate_element_shells(&classes, out_dir)
 }
 
-// Writes the C++ class of each class of elements that DOM/NodeClasses.json lists as a shell: a header-only class over
-// its layout class, which adds nothing to it, and which libweb_rust makes the elements of whole, with the vtable
-// pointers DOM/ElementObjects.cpp takes from a probe of the class. The class keeps the C++ type identity of the elements,
-// for is<>, as<> and the bindings, and the interface name its vtable answers with. CMakeLists.txt copies the headers to
-// where <LibWeb/Namespace/Class.h> finds them.
+// Writes the C++ class of each class of elements that DOM/NodeClasses.json lists as a shell: a header-only class that
+// adds nothing to the class it derives from. The class keeps the C++ type identity of the elements, for is<>, as<> and
+// the bindings, and the interface name its vtable answers with, and overrides the C++ virtual functions of the steps
+// that Rust has for the class, to forward to them (see ForwardedStep). CMakeLists.txt copies the headers to where
+// <LibWeb/Namespace/Class.h> finds them.
+//
+// A shell that derives from a layout class is one libweb_rust makes the elements of whole, with the vtable pointers
+// DOM/ElementObjects.cpp takes from a probe of the class. One that derives from another class of elements has the
+// payload of that class, which C++ constructs over the prefix libweb_rust made, see DOM::RustMadePrefix.
+// DOM/ElementObjects.cpp checks that each is one or the other.
 fn generate_element_shells(classes: &[NodeClass], out_dir: &Path) -> Result<(), Box<dyn Error>> {
     for class in classes {
         let Some(interface) = class.shell else {
             continue;
         };
         let base = &classes[class.parent.expect("a shell is an element")];
-        if !class.rust_owned || !ELEMENT_LAYOUT_CLASSES.contains(&base.name.as_str()) {
+        if !class.rust_owned {
             return Err(format!(
-                "the shell {} does not derive from a layout class of elements",
+                "the shell {} is no class of elements whose objects libweb_rust defines",
                 class.name
             )
             .into());
@@ -2792,6 +2912,12 @@ fn generate_element_shells(classes: &[NodeClass], out_dir: &Path) -> Result<(), 
             ShellInterface::Idl => "WEB_WRAPPABLE",
             ShellInterface::NonIdl => "WEB_NON_IDL_WRAPPABLE",
         };
+        let constructor_argument = if ELEMENT_LAYOUT_CLASSES.contains(&base.name.as_str()) {
+            "DOM::VtableProbe probe"
+        } else {
+            "DOM::RustMadePrefix prefix"
+        };
+        let constructor_argument_name = constructor_argument.rsplit(' ').next().unwrap();
         let (name, base_name) = (&class.name, &base.name);
         let header = format!(
             "// Generated by Rust/build.rs from DOM/NodeClasses.json, which lists {name} as a shell.\n\n\
@@ -2802,15 +2928,21 @@ fn generate_element_shells(classes: &[NodeClass], out_dir: &Path) -> Result<(), 
              {wrappable}({name}, {base_name});\n    \
              friend struct DOM::RustElementObjectHooks;\n\n\
              private:\n    \
-             explicit {name}(DOM::VtableProbe probe)\n        \
-             : {base_name}(probe)\n    \
+             explicit {name}({constructor_argument})\n        \
+             : {base_name}({constructor_argument_name})\n    \
              {{\n    \
              }}\n    \
              virtual ~{name}() override = default;\n\
+             {forwarders}\
              }};\n\n\
              }}\n",
             base_namespace = base.namespace,
             namespace = class.namespace,
+            forwarders = class
+                .forwarded_steps
+                .iter()
+                .map(|step| format!("\n{}", step.forwarder()))
+                .collect::<String>(),
         );
         std::fs::create_dir_all(out_dir.join(&class.namespace))?;
         std::fs::write(out_dir.join(&class.namespace).join(format!("{name}.h")), header)?;
@@ -3121,6 +3253,8 @@ fn main() -> Result<(), Box<dyn Error>> {
             manifest_dir.join("src/dom/trace.rs"),
             manifest_dir.join("src/dom/tree_version.rs"),
             manifest_dir.join("src/dom/weak_cells.rs"),
+            manifest_dir.join("src/html/summary.rs"),
+            manifest_dir.join("src/html/title.rs"),
         ],
         &out_dir,
         Path::new("DOM/RustFFI.h"),

@@ -415,6 +415,39 @@ pub struct DomHooks {
     pub presentational_hints: PresentationalHintHooks,
     /// See [`box_kind`].
     pub box_kind: unsafe extern "C" fn(element: RawNodeRef) -> u8,
+    /// See [`ElementStepHooks`].
+    pub element_steps: ElementStepHooks,
+}
+
+/// The callbacks through which the steps that Rust runs for classes of elements, see element_steps.rs, and the members
+/// of their interfaces that Rust has, reach the systems that C++ keeps.
+#[repr(C)]
+pub struct ElementStepHooks {
+    /// See [`document_title_changed`].
+    pub document_title_changed: unsafe extern "C" fn(document: RawNodeRef),
+    /// See [`refresh_disabled_state_of_descendant_form_controls`].
+    pub refresh_disabled_state_of_descendant_form_controls: unsafe extern "C" fn(field_set: RawNodeRef),
+    /// See [`form_owner_of_field_set`].
+    pub form_owner_of_field_set: unsafe extern "C" fn(field_set: RawNodeRef) -> RawNullableNodeRef,
+    /// See [`obtain_theme_color`].
+    pub obtain_theme_color: unsafe extern "C" fn(document: RawNodeRef),
+    /// See [`obtain_supported_color_schemes`].
+    pub obtain_supported_color_schemes: unsafe extern "C" fn(document: RawNodeRef),
+    /// See [`set_referrer_policy_from_meta_content`].
+    pub set_referrer_policy_from_meta_content: unsafe extern "C" fn(document: RawNodeRef, content: usize),
+    /// See [`run_shared_declarative_refresh_steps`].
+    pub run_shared_declarative_refresh_steps: unsafe extern "C" fn(meta_element: RawNodeRef, input: usize),
+    /// See [`set_pragma_set_default_language`].
+    pub set_pragma_set_default_language: unsafe extern "C" fn(document: RawNodeRef, candidate: usize),
+    /// See [`enforce_meta_content_security_policy`].
+    pub enforce_meta_content_security_policy: unsafe extern "C" fn(document: RawNodeRef, input: usize),
+    /// See [`first_base_elements_changed`].
+    pub first_base_elements_changed: unsafe extern "C" fn(
+        document: RawNodeRef,
+        first_base_element_with_href: RawNullableNodeRef,
+        first_base_element_with_target: RawNullableNodeRef,
+        href_of_first_base_element_with_href_changed: bool,
+    ),
 }
 
 /// The callbacks through which the presentational hints of elements reach C++: the steps of the C++ classes that have
@@ -504,9 +537,12 @@ fn hooks(_main_thread: &mut MainThread<'_>) -> &'static DomHooks {
 /// No node may exist yet, and the call must be made on the main thread, before any other thread starts.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_dom_register_hooks(hooks: &'static DomHooks) {
-    super::element_steps::verify_steps_are_not_in_cxx_too();
+    super::element_steps::verify_class_steps();
     // SAFETY: Guaranteed by the caller.
-    unsafe { *HOOKS.0.get() = Some(hooks) };
+    unsafe {
+        super::node_class::add_cxx_class_steps();
+        *HOOKS.0.get() = Some(hooks);
+    }
 }
 
 /// What the DOM's algorithms do as they insert `node` into `parent`, before step 4.2, after step 4.1 has emptied a
@@ -575,6 +611,149 @@ pub(crate) fn schedule_list_item_renumbering_for_list_owner(main_thread: &mut Ma
 pub(crate) fn list_box_options_changed(main_thread: &mut MainThread<'_>, select: NodeRef) {
     // SAFETY: The callback is called on the main thread with a live select element.
     unsafe { (hooks(main_thread).list_box_options_changed)(select) }
+}
+
+/// Tells the page of the title of `document`, which may have changed, where the document is the active document of a
+/// traversable navigable.
+///
+/// Allocates. Runs no script, and leaves the tree as it is.
+#[inline]
+pub(crate) fn document_title_changed(main_thread: &mut MainThread<'_>, document: NodeRef) {
+    // SAFETY: The callback is called on the main thread with a live document.
+    unsafe { (hooks(main_thread).element_steps.document_title_changed)(document) }
+}
+
+/// Has the form-associated elements among the descendants of `field_set`, a fieldset element, refresh their disabled
+/// state, which its disabled attribute and its first legend element child decide.
+///
+/// Allocates. Runs no script, and leaves the tree as it is.
+#[inline]
+pub(crate) fn refresh_disabled_state_of_descendant_form_controls(main_thread: &mut MainThread<'_>, field_set: NodeRef) {
+    // SAFETY: The callback is called on the main thread with a live fieldset element.
+    unsafe {
+        (hooks(main_thread)
+            .element_steps
+            .refresh_disabled_state_of_descendant_form_controls)(field_set);
+    }
+}
+
+/// The form owner of `field_set`, a fieldset element, which C++ keeps.
+/// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#form-owner
+///
+/// Runs no script, and leaves the tree as it is.
+#[inline]
+pub(crate) fn form_owner_of_field_set(main_thread: &mut MainThread<'_>, field_set: NodeRef) -> Option<NodeRef> {
+    // SAFETY: The callback is called on the main thread with a live fieldset element.
+    unsafe { (hooks(main_thread).element_steps.form_owner_of_field_set)(field_set) }.into()
+}
+
+/// Tells the page of the theme color of `document`, which the meta elements named theme-color give.
+/// https://html.spec.whatwg.org/multipage/semantics.html#meta-theme-color
+///
+/// Allocates. Runs no script, and leaves the tree as it is.
+#[inline]
+pub(crate) fn obtain_theme_color(main_thread: &mut MainThread<'_>, document: NodeRef) {
+    // SAFETY: The callback is called on the main thread with a live document.
+    unsafe { (hooks(main_thread).element_steps.obtain_theme_color)(document) }
+}
+
+/// Has `document` take in the color schemes that the meta elements named color-scheme give.
+/// https://html.spec.whatwg.org/multipage/semantics.html#meta-color-scheme
+///
+/// Allocates. Runs no script, and leaves the tree as it is.
+#[inline]
+pub(crate) fn obtain_supported_color_schemes(main_thread: &mut MainThread<'_>, document: NodeRef) {
+    // SAFETY: The callback is called on the main thread with a live document.
+    unsafe { (hooks(main_thread).element_steps.obtain_supported_color_schemes)(document) }
+}
+
+/// Steps 4 to 6 of updating the referrer policy of `document` from the content attribute of a meta element named
+/// referrer, whose value is `content`.
+/// https://html.spec.whatwg.org/multipage/semantics.html#meta-referrer
+///
+/// Runs no script, and leaves the tree as it is.
+#[inline]
+pub(crate) fn set_referrer_policy_from_meta_content(
+    main_thread: &mut MainThread<'_>,
+    document: NodeRef,
+    content: &ak::Utf16String,
+) {
+    // SAFETY: The callback is called on the main thread with a live document and a live string.
+    unsafe {
+        (hooks(main_thread).element_steps.set_referrer_policy_from_meta_content)(document, content.raw_identity());
+    }
+}
+
+/// Runs the shared declarative refresh steps with the node document of `meta_element`, `input`, and `meta_element`.
+/// https://html.spec.whatwg.org/multipage/document-lifecycle.html#shared-declarative-refresh-steps
+///
+/// Allocates. Runs no script, and leaves the tree as it is.
+#[inline]
+pub(crate) fn run_shared_declarative_refresh_steps(
+    main_thread: &mut MainThread<'_>,
+    meta_element: NodeRef,
+    input: &ak::Utf16String,
+) {
+    // SAFETY: The callback is called on the main thread with a live meta element and a live string.
+    unsafe {
+        (hooks(main_thread).element_steps.run_shared_declarative_refresh_steps)(meta_element, input.raw_identity());
+    }
+}
+
+/// Sets the pragma-set default language of `document` to `candidate`, which changes the language of the elements
+/// that take it.
+/// https://html.spec.whatwg.org/multipage/semantics.html#pragma-set-default-language
+///
+/// Allocates. Runs no script, and leaves the tree as it is.
+#[inline]
+pub(crate) fn set_pragma_set_default_language(
+    main_thread: &mut MainThread<'_>,
+    document: NodeRef,
+    candidate: &ak::Utf16String,
+) {
+    // SAFETY: The callback is called on the main thread with a live document and a live string.
+    unsafe { (hooks(main_thread).element_steps.set_pragma_set_default_language)(document, candidate.raw_identity()) }
+}
+
+/// Steps 3 to 5 of the Content security policy state of a meta element, whose content attribute's value is `input`,
+/// which enforce the policy it gives on `document`.
+/// https://html.spec.whatwg.org/multipage/semantics.html#attr-meta-http-equiv-content-security-policy
+///
+/// Allocates. Runs no script, and leaves the tree as it is.
+#[inline]
+pub(crate) fn enforce_meta_content_security_policy(
+    main_thread: &mut MainThread<'_>,
+    document: NodeRef,
+    input: &ak::Utf16String,
+) {
+    // SAFETY: The callback is called on the main thread with a live document and a live string.
+    unsafe { (hooks(main_thread).element_steps.enforce_meta_content_security_policy)(document, input.raw_identity()) }
+}
+
+/// Tells `document` which of its base elements are the first base element with an href attribute and the first base
+/// element with a target attribute, in tree order, either of which may have changed, as may the href attribute of the
+/// first with one where `href_of_first_base_element_with_href_changed` says so. Sets the frozen base URL of the first
+/// with an href attribute where the spec says to.
+/// https://html.spec.whatwg.org/multipage/semantics.html#frozen-base-url
+///
+/// Allocates. Runs no script, and leaves the tree as it is.
+#[inline]
+pub(crate) fn first_base_elements_changed(
+    main_thread: &mut MainThread<'_>,
+    document: NodeRef,
+    first_base_element_with_href: Option<NodeRef>,
+    first_base_element_with_target: Option<NodeRef>,
+    href_of_first_base_element_with_href_changed: bool,
+) {
+    // SAFETY: The callback is called on the main thread with a live document and live base elements of it.
+    unsafe {
+        (hooks(main_thread).element_steps.first_base_elements_changed)(
+            document,
+            first_base_element_with_href.into(),
+            first_base_element_with_target.into(),
+            href_of_first_base_element_with_href_changed,
+        );
+    }
 }
 
 /// What the DOM's insertions do for `node` after steps 7.2 to 7.6, which have inserted it into the children of `parent`,
