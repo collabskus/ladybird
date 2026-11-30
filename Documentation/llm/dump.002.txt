@@ -1,4 +1,35 @@
-﻿/// storage with a live set::ConstIterator then produces the same values as the iterator protocol.
+﻿FILE: Libraries/LibJS/Rust/src/runtime/set_iterator.rs
+/*
+ * Copyright (c) 2026-present, the Ladybird developers.
+ *
+ * SPDX-License-Identifier: BSD-2-Clause
+ */
+
+use core::cell::Cell;
+
+use libgc_api::Trace;
+
+use crate::bytecode::executable::StaticPropertyLookupCacheSite;
+use crate::bytecode::property_access::get_own_property_without_side_effects;
+use crate::gc::class::{GcCell, define_cell};
+use crate::interpreter::vm::Vm;
+use crate::layout::cell::Gc;
+use crate::layout::object::Object;
+use crate::layout::value::Value;
+use crate::runtime::array::Array;
+use crate::runtime::completion::ThrowCompletionOr;
+use crate::runtime::function_object::FunctionObject;
+use crate::runtime::iterator::{BuiltinIteratorNext, BuiltinIteratorStep};
+use crate::runtime::object::{
+    MayInterfereWithIndexedPropertyAccess, ORDINARY_OBJECT_METHODS, PropertyKind, define_object_class,
+};
+use crate::runtime::realm::Realm;
+use crate::runtime::set::{ConstIterator, Set};
+use crate::runtime::set_prototype::SetPrototype;
+
+/// Returns true if iterating a Set with iterator_method cannot be observed: iterator_method is this realm's original
+/// Set.prototype.values, and %SetIteratorPrototype%.next is still the original data property. Walking the Set's
+/// storage with a live set::ConstIterator then produces the same values as the iterator protocol.
 pub fn set_iteration_is_unobservable(vm: &Vm, realm: Gc<Realm>, iterator_method: Gc<FunctionObject>) -> bool {
     let set_prototype = realm
         .intrinsics()
@@ -233813,8 +233844,16 @@ pub(crate) enum ReflectedType {
     /// USVString that is a URL, [URL].
     Url,
     Boolean,
-    Long,
-    UnsignedLong,
+    /// long, with the default value of [ReflectDefault], if it has one.
+    Long {
+        default_value: Option<i32>,
+    },
+    /// unsigned long, with the default value of [ReflectDefault] and the range [clampedMin, clampedMax] of
+    /// [ReflectRange], if it has them.
+    UnsignedLong {
+        default_value: Option<u32>,
+        clamped_range: Option<(u32, u32)>,
+    },
     /// DOMString limited to the keywords of an enumerated attribute, [Enumerated].
     Enumerated(&'static ReflectedEnumeration),
     /// DOMString? limited to the keywords of an enumerated attribute, [Enumerated], which is null for a missing
@@ -233972,7 +234011,13 @@ impl ReflectedAttribute {
         name: &'static str,
         content_attribute: &'static str,
     ) -> Self {
-        Self::new(class, interface, name, content_attribute, ReflectedType::Long)
+        Self::new(
+            class,
+            interface,
+            name,
+            content_attribute,
+            ReflectedType::Long { default_value: None },
+        )
     }
 
     pub(crate) const fn unsigned_long(
@@ -233981,7 +234026,16 @@ impl ReflectedAttribute {
         name: &'static str,
         content_attribute: &'static str,
     ) -> Self {
-        Self::new(class, interface, name, content_attribute, ReflectedType::UnsignedLong)
+        Self::new(
+            class,
+            interface,
+            name,
+            content_attribute,
+            ReflectedType::UnsignedLong {
+                default_value: None,
+                clamped_range: None,
+            },
+        )
     }
 
     pub(crate) const fn enumerated(
@@ -234014,6 +234068,42 @@ impl ReflectedAttribute {
             content_attribute,
             ReflectedType::NullableEnumerated(enumeration),
         )
+    }
+
+    /// The attribute, a long or an unsigned long, with the default value of its [ReflectDefault].
+    pub(crate) const fn with_default_value(self, default_value: i64) -> Self {
+        let reflected_type = match self.reflected_type {
+            ReflectedType::Long { .. } => {
+                assert!(default_value >= i32::MIN as i64 && default_value <= i32::MAX as i64);
+                ReflectedType::Long {
+                    default_value: Some(default_value as i32),
+                }
+            }
+            ReflectedType::UnsignedLong { clamped_range, .. } => {
+                assert!(default_value >= 0 && default_value <= MAXIMUM_UNSIGNED_LONG as i64);
+                ReflectedType::UnsignedLong {
+                    default_value: Some(default_value as u32),
+                    clamped_range,
+                }
+            }
+            _ => panic!("only a long or an unsigned long has a default value"),
+        };
+        Self { reflected_type, ..self }
+    }
+
+    /// The attribute, an unsigned long, clamped to the range [clampedMin, clampedMax] of its [ReflectRange].
+    pub(crate) const fn clamped_to_range(self, clamped_min: u32, clamped_max: u32) -> Self {
+        let ReflectedType::UnsignedLong { default_value, .. } = self.reflected_type else {
+            panic!("only an unsigned long is clamped to a range");
+        };
+        assert!(clamped_min <= clamped_max && clamped_max <= MAXIMUM_UNSIGNED_LONG);
+        Self {
+            reflected_type: ReflectedType::UnsignedLong {
+                default_value,
+                clamped_range: Some((clamped_min, clamped_max)),
+            },
+            ..self
+        }
     }
 
     /// The attribute, whose setter is not [CEReactions].
@@ -234139,14 +234229,18 @@ pub(crate) fn reflected_getter<const NUMBER: usize>(vm: &Vm) -> ThrowCompletionO
             // SAFETY: The node is a live element, and the bindings run on the main thread.
             Value::from_bool(unsafe { dom_bindings::has_reflected_attribute(element, content_attribute) })
         }
-        // If a reflected IDL attribute has the type long:
+        // If a reflected IDL attribute has the type long, optionally limited to only non-negative numbers and
+        // optionally with a default value defaultValue:
         // 1. Let contentAttributeValue be the result of running this's get the content attribute.
         // 2. If contentAttributeValue is not null:
-        //    1. Let parsedValue be the result of integer parsing contentAttributeValue.
+        //    1. Let parsedValue be the result of integer parsing contentAttributeValue if the reflected IDL attribute
+        //       is not limited to only non-negative numbers; otherwise the result of non-negative integer parsing
+        //       contentAttributeValue.
         //    2. If parsedValue is not an error and is within the long range, then return parsedValue.
-        // 3. FIXME: If the reflected IDL attribute has a default value, then return it.
-        // 4. Return 0.
-        ReflectedType::Long => {
+        // 3. If the reflected IDL attribute has a default value, then return defaultValue.
+        // 4. FIXME: If the reflected IDL attribute is limited to only non-negative numbers, then return -1.
+        // 5. Return 0.
+        ReflectedType::Long { default_value } => {
             // SAFETY: The node is a live element, and the bindings run on the main thread.
             let value = unsafe {
                 dom_bindings::with_reflected_attribute_value(element, content_attribute, |value| {
@@ -234155,36 +234249,49 @@ pub(crate) fn reflected_getter<const NUMBER: usize>(vm: &Vm) -> ThrowCompletionO
                         .and_then(|value| i32::try_from(value).ok())
                 })
             };
-            Value::from_i32(value.unwrap_or(0))
+            Value::from_i32(value.or(default_value).unwrap_or(0))
         }
-        // If a reflected IDL attribute has the type unsigned long:
+        // If a reflected IDL attribute has the type unsigned long, optionally limited to only positive numbers,
+        // limited to only positive numbers with fallback, or clamped to the range [clampedMin, clampedMax], and
+        // optionally with a default value defaultValue:
         // 1. Let contentAttributeValue be the result of running this's get the content attribute.
         // 2. Let minimum be 0.
-        // FIXME: 3. If the reflected IDL attribute is limited to only positive numbers or limited to only positive
+        // 3. FIXME: If the reflected IDL attribute is limited to only positive numbers or limited to only positive
         //           numbers with fallback, then set minimum to 1.
-        // FIXME: 4. If the reflected IDL attribute is clamped to the range, then set minimum to clampedMin.
+        // 4. If the reflected IDL attribute is clamped to the range, then set minimum to clampedMin.
         // 5. Let maximum be 2147483647 if the reflected IDL attribute is not clamped to the range; otherwise
         //    clampedMax.
         // 6. If contentAttributeValue is not null:
         //    1. Let parsedValue be the result of non-negative integer parsing contentAttributeValue.
         //    2. If parsedValue is not an error and is in the range minimum to maximum, inclusive, then return
         //       parsedValue.
-        // NB: A value that integer parsing makes negative is out of the range, which is all that non-negative integer
-        //     parsing adds.
-        // FIXME: 7. If parsedValue is an error, it is less than minimum, or it is greater than maximum, and the
-        //           reflected IDL attribute has a default value, then return it.
+        //    3. If parsedValue is not an error and the reflected IDL attribute is clamped to the range:
+        //       1. If parsedValue is less than minimum, then return minimum.
+        //       2. Return maximum.
+        // 7. If the reflected IDL attribute has a default value, then return defaultValue.
         // 8. Return minimum.
-        ReflectedType::UnsignedLong => {
+        ReflectedType::UnsignedLong {
+            default_value,
+            clamped_range,
+        } => {
+            let (minimum, maximum) = clamped_range.unwrap_or((0, MAXIMUM_UNSIGNED_LONG));
             // SAFETY: The node is a live element, and the bindings run on the main thread.
             let value = unsafe {
                 dom_bindings::with_reflected_attribute_value(element, content_attribute, |value| {
-                    value
-                        .and_then(|value| parse_integer(value.units()))
-                        .and_then(|value| u32::try_from(value).ok())
-                        .filter(|value| *value <= MAXIMUM_UNSIGNED_LONG)
+                    let parsed_value = parse_non_negative_integer(value?.units())?;
+                    if (u64::from(minimum)..=u64::from(maximum)).contains(&parsed_value) {
+                        return u32::try_from(parsed_value).ok();
+                    }
+                    clamped_range.map(|_| {
+                        if parsed_value < u64::from(minimum) {
+                            minimum
+                        } else {
+                            maximum
+                        }
+                    })
                 })
             };
-            Value::from_i32(value.unwrap_or(0).cast_signed())
+            Value::from_i32(value.or(default_value).unwrap_or(minimum).cast_signed())
         }
         // If a reflected IDL attribute is an enumerated attribute:
         ReflectedType::Enumerated(enumeration) => {
@@ -234289,10 +234396,12 @@ pub(crate) fn reflected_setter<const NUMBER: usize>(vm: &Vm) -> ThrowCompletionO
                 }
                 Utf16String::default()
             }
-            // If a reflected IDL attribute has the type long, then its setter steps are to run this's set the content
-            // attribute with the given value converted to the shortest possible string representing the number as a
-            // valid integer.
-            ReflectedType::Long => integer_string(i64::from(to_long(vm, value)?)),
+            // If a reflected IDL attribute has the type long, then its setter steps are:
+            // 1. FIXME: If the reflected IDL attribute is limited to only non-negative numbers and the given value is
+            //           negative, then throw an "IndexSizeError" DOMException.
+            // 2. Run this's set the content attribute with the given value converted to the shortest possible string
+            //    representing the number as a valid integer.
+            ReflectedType::Long { .. } => integer_string(i64::from(to_long(vm, value)?)),
             // If a reflected IDL attribute has the type unsigned long, then its setter steps are:
             // 1. FIXME: If the reflected IDL attribute is limited to only positive numbers and the given value is 0,
             //           then throw an "IndexSizeError" DOMException.
@@ -234300,16 +234409,16 @@ pub(crate) fn reflected_setter<const NUMBER: usize>(vm: &Vm) -> ThrowCompletionO
             // 3. FIXME: If the reflected IDL attribute is limited to only positive numbers or limited to only positive
             //           numbers with fallback, then set minimum to 1.
             // 4. Let newValue be minimum.
-            // 5. FIXME: If the reflected IDL attribute has a default value, then set newValue to it.
+            // 5. If the reflected IDL attribute has a default value, then set newValue to defaultValue.
             // 6. If the given value is in the range minimum to 2147483647, inclusive, then set newValue to it.
             // 7. Run this's set the content attribute with newValue converted to the shortest possible string
             //    representing the number as a valid non-negative integer.
-            ReflectedType::UnsignedLong => {
+            ReflectedType::UnsignedLong { default_value, .. } => {
                 let given_value = to_unsigned_long(vm, value)?;
                 let new_value = if given_value <= MAXIMUM_UNSIGNED_LONG {
                     given_value
                 } else {
-                    0
+                    default_value.unwrap_or(0)
                 };
                 integer_string(i64::from(new_value))
             }
@@ -234378,6 +234487,32 @@ fn integer_string(value: i64) -> Utf16String {
 /// The rules for parsing integers, https://html.spec.whatwg.org/multipage/common-microsyntaxes.html#rules-for-parsing-integers
 /// NB: As in LibWeb's C++ (HTML/Numbers.cpp), a value that is not a 64-bit integer is an error.
 fn parse_integer(input: Utf16StringUnits<'_>) -> Option<i64> {
+    let (is_negative, magnitude) = parse_integer_sign_and_magnitude(input)?;
+    if is_negative && magnitude == i64::MIN.unsigned_abs() {
+        return Some(i64::MIN);
+    }
+    let value = i64::try_from(magnitude).ok()?;
+    Some(if is_negative { -value } else { value })
+}
+
+/// The rules for parsing non-negative integers, https://html.spec.whatwg.org/multipage/common-microsyntaxes.html#rules-for-parsing-non-negative-integers
+/// NB: A value too large for a u64 is u64::MAX, which is larger than any maximum a reflected attribute has.
+fn parse_non_negative_integer(input: Utf16StringUnits<'_>) -> Option<u64> {
+    // 1. Let input be the string being parsed.
+    // 2. Let value be the result of parsing input using the rules for parsing integers.
+    // 3. If value is an error, return an error.
+    let (is_negative, magnitude) = parse_integer_sign_and_magnitude(input)?;
+    // 4. If value is less than zero, return an error.
+    if is_negative && magnitude != 0 {
+        return None;
+    }
+    // 5. Return value.
+    Some(magnitude)
+}
+
+/// The sign and the magnitude of the integer that the rules for parsing integers parse, or none for an error, with a
+/// magnitude too large for a u64 as u64::MAX.
+fn parse_integer_sign_and_magnitude(input: Utf16StringUnits<'_>) -> Option<(bool, u64)> {
     match input {
         Utf16StringUnits::Ascii(units) | Utf16StringUnits::Latin1(units) => {
             parse_integer_units(units.iter().map(|&unit| u16::from(unit)))
@@ -234386,7 +234521,7 @@ fn parse_integer(input: Utf16StringUnits<'_>) -> Option<i64> {
     }
 }
 
-fn parse_integer_units(mut input: impl Iterator<Item = u16>) -> Option<i64> {
+fn parse_integer_units(mut input: impl Iterator<Item = u16>) -> Option<(bool, u64)> {
     // 1. Let input be the string being parsed.
     // 2. Let position be a pointer into input, initially pointing at the start of the string.
     // 3. Let sign have the value "positive".
@@ -234416,16 +234551,12 @@ fn parse_integer_units(mut input: impl Iterator<Item = u16>) -> Option<i64> {
     let mut magnitude = u64::from(current - u16::from(b'0'));
     for unit in input.take_while(|&unit| is_ascii_digit(unit)) {
         magnitude = magnitude
-            .checked_mul(10)?
-            .checked_add(u64::from(unit - u16::from(b'0')))?;
+            .saturating_mul(10)
+            .saturating_add(u64::from(unit - u16::from(b'0')));
     }
 
     // 10. If sign is "positive", return value, otherwise return the result of subtracting value from zero.
-    if is_negative && magnitude == i64::MIN.unsigned_abs() {
-        return Some(i64::MIN);
-    }
-    let value = i64::try_from(magnitude).ok()?;
-    Some(if is_negative { -value } else { value })
+    Some((is_negative, magnitude))
 }
 
 /// https://infra.spec.whatwg.org/#ascii-whitespace
@@ -234497,6 +234628,18 @@ mod tests {
         assert_eq!(parse("-9223372036854775809"), None);
         assert_eq!(parse("99999999999999999999"), None);
         assert_eq!(parse("1.5"), Some(1));
+    }
+
+    #[test]
+    fn parses_non_negative_integers() {
+        let parse = |string: &str| parse_non_negative_integer(Utf16String::from_utf8(string).as_units());
+        assert_eq!(parse(""), None);
+        assert_eq!(parse("-1"), None);
+        assert_eq!(parse("-0"), Some(0));
+        assert_eq!(parse(" 7x"), Some(7));
+        assert_eq!(parse("+1000"), Some(1000));
+        assert_eq!(parse("99999999999999999999"), Some(u64::MAX));
+        assert_eq!(parse("-99999999999999999999"), None);
     }
 
     #[test]
@@ -390190,26 +390333,19 @@ set(SOURCES
     HTML/HTMLAudioElement.cpp
     HTML/HTMLBaseElement.cpp
     HTML/HTMLBodyElement.cpp
-    HTML/HTMLBRElement.cpp
     HTML/HTMLButtonElement.cpp
     HTML/HTMLCanvasElement.cpp
-    HTML/HTMLDataElement.cpp
     HTML/HTMLDataListElement.cpp
     HTML/HTMLDetailsElement.cpp
     HTML/HTMLDialogElement.cpp
-    HTML/HTMLDirectoryElement.cpp
-    HTML/HTMLDListElement.cpp
     HTML/HTMLDocument.cpp
     HTML/HTMLElement.cpp
     HTML/HTMLEmbedElement.cpp
     HTML/HTMLFieldSetElement.cpp
-    HTML/HTMLFontElement.cpp
     HTML/HTMLFormControlsCollection.cpp
     HTML/HTMLFormElement.cpp
     HTML/HTMLFrameElement.cpp
     HTML/HTMLFrameSetElement.cpp
-    HTML/HTMLHeadElement.cpp
-    HTML/HTMLHeadingElement.cpp
     HTML/HTMLHtmlElement.cpp
     HTML/HTMLHyperlinkElementUtils.cpp
     HTML/HTMLIFrameElement.cpp
@@ -390219,44 +390355,32 @@ set(SOURCES
     HTML/HTMLInsertion.cpp
     HTML/HTMLLabelElement.cpp
     HTML/HTMLLegendElement.cpp
-    HTML/HTMLLIElement.cpp
     HTML/HTMLLinkElement.cpp
     HTML/HTMLMapElement.cpp
-    HTML/HTMLMarqueeElement.cpp
     HTML/HTMLMediaElement.cpp
     HTML/MediaControls.cpp
-    HTML/HTMLMenuElement.cpp
     HTML/HTMLMetaElement.cpp
     HTML/HTMLMeterElement.cpp
-    HTML/HTMLModElement.cpp
     HTML/HTMLObjectElement.cpp
-    HTML/HTMLOListElement.cpp
-    HTML/HTMLOptGroupElement.cpp
     HTML/HTMLOptionElement.cpp
     HTML/HTMLOptionsCollection.cpp
     HTML/HTMLOrSVGOrMathMLElement.cpp
     HTML/HTMLOrSVGScriptElement.cpp
     HTML/HTMLOutputElement.cpp
-    HTML/HTMLParamElement.cpp
-    HTML/HTMLPictureElement.cpp
     HTML/HTMLProgressElement.cpp
-    HTML/HTMLQuoteElement.cpp
     HTML/HTMLScriptElement.cpp
     HTML/HTMLSelectedContentElement.cpp
     HTML/HTMLSelectElement.cpp
     HTML/HTMLSlotElement.cpp
     HTML/HTMLSourceElement.cpp
-    HTML/HTMLSpanElement.cpp
     HTML/HTMLStyleElement.cpp
     HTML/HTMLSummaryElement.cpp
     HTML/HTMLTableCellElement.cpp
-    HTML/HTMLTableColElement.cpp
     HTML/HTMLTableElement.cpp
     HTML/HTMLTableRowElement.cpp
     HTML/HTMLTableSectionElement.cpp
     HTML/HTMLTemplateElement.cpp
     HTML/HTMLTextAreaElement.cpp
-    HTML/HTMLTimeElement.cpp
     HTML/HTMLTitleElement.cpp
     HTML/HTMLTrackElement.cpp
     HTML/HTMLVideoElement.cpp
@@ -390813,6 +390937,34 @@ sync_rust_crate_ffi_headers(
         DOM/RustFFI.h
         DOM/NodeClassHeadersGenerated.h
         DOM/NodeClassesGenerated.h
+        HTML/HTMLBRElement.h
+        HTML/HTMLDListElement.h
+        HTML/HTMLDataElement.h
+        HTML/HTMLDirectoryElement.h
+        HTML/HTMLDivElement.h
+        HTML/HTMLFontElement.h
+        HTML/HTMLHRElement.h
+        HTML/HTMLHeadElement.h
+        HTML/HTMLHeadingElement.h
+        HTML/HTMLLIElement.h
+        HTML/HTMLMarqueeElement.h
+        HTML/HTMLMenuElement.h
+        HTML/HTMLModElement.h
+        HTML/HTMLOListElement.h
+        HTML/HTMLOptGroupElement.h
+        HTML/HTMLParagraphElement.h
+        HTML/HTMLParamElement.h
+        HTML/HTMLPictureElement.h
+        HTML/HTMLPreElement.h
+        HTML/HTMLQuoteElement.h
+        HTML/HTMLSpanElement.h
+        HTML/HTMLTableCaptionElement.h
+        HTML/HTMLTableColElement.h
+        HTML/HTMLTimeElement.h
+        HTML/HTMLUListElement.h
+        HTML/HTMLUnknownElement.h
+        MathML/MathMLMiElement.h
+        MathML/MathMLMspaceElement.h
 )
 add_dependencies(LibWeb libweb_rust-ffi-headers)
 target_link_libraries(libweb_bindings_rust INTERFACE LibGfx LibGC LibUnicode)
@@ -437008,7 +437160,7 @@ static void publish_element_selector_features(StyleEngine& style_engine, DOM::El
 
     u8 heading_level = 0;
     if (has_flag(kind.open_facts, ElementOpenFacts::Heading))
-        heading_level = static_cast<u8>(min(as<HTML::HTMLHeadingElement>(element).heading_level(), 255u));
+        heading_level = static_cast<u8>(min(as<HTML::HTMLElement>(element).computed_heading_level(), 255u));
 
     publication.append_row(element, {
                                         .element = &element,
@@ -437743,8 +437895,6 @@ static void record_element_heading_level(DOM::Element& element)
         return;
 
     auto const* heading = as_if<HTML::HTMLHeadingElement>(element);
-    // Attribute invalidation runs before the document tree version is bumped, so the DOM-facing
-    // heading_level() cache can still hold the value from before a headingoffset mutation.
     auto level = heading ? heading->computed_heading_level() : 0;
     StyleEngineFFI::style_engine_set_element_heading_level(style_engine->host(), element.style_node_id(), static_cast<u8>(min(level, 255u)));
 }
@@ -450871,6 +451021,7 @@ FILE: Libraries/LibWeb/DOM/AccessibilityTreeNode.cpp
 #include <LibWeb/HTML/HTMLDetailsElement.h>
 #include <LibWeb/HTML/HTMLFrameElement.h>
 #include <LibWeb/HTML/HTMLHeadElement.h>
+#include <LibWeb/HTML/HTMLHeadingElement.h>
 #include <LibWeb/HTML/HTMLHtmlElement.h>
 #include <LibWeb/HTML/HTMLIFrameElement.h>
 #include <LibWeb/HTML/HTMLInputElement.h>
@@ -451450,7 +451601,11 @@ i64 AccessibilityTreeNode::serialize_node_as_node_data(Vector<WebView::Accessibi
             // hierarchicalLevel()), Blink (AXNodeObject::HeadingLevel() vs. AXNodeObject::HierarchicalLevel()) and Gecko
             // (HTMLHeadingAccessible vs. GroupPosition().level) all make. On any other role aria-level is an author error
             // and is ignored. A treeitem's depth isn't computed from its nesting yet, as Blink's HierarchicalLevel() does.
-            if (auto level = element.aria_level(); level.has_value() && role.has_value()) {
+            auto level = element.aria_level();
+            // NB: A heading element without an aria-level attribute has the default level of its tag name.
+            if (!level.has_value() && is<HTML::HTMLHeadingElement>(element))
+                level = element.aria_level_or_default_semantics();
+            if (level.has_value() && role.has_value()) {
                 if (auto parsed = level->to_number<i32>(); parsed.has_value() && *parsed >= 1) {
                     if (*role == ARIA::Role::heading)
                         node_data.heading_level = *parsed;
@@ -488286,6 +488441,16 @@ public:
         }
     }
 
+    static void schedule_list_item_renumbering_for_list_owner(Node* element)
+    {
+        as<Element>(*element).schedule_list_item_renumber_for_list_owner();
+    }
+
+    static void list_box_options_changed(Node* select)
+    {
+        as<HTML::HTMLSelectElement>(*select).list_box_options_did_change();
+    }
+
     // NB: The parser's insertions leave the list numbering alone, see RustFFI::InsertionKind::Parser.
     static void schedule_list_item_renumbering(ReadonlySpan<GC::Ref<Node>> nodes)
     {
@@ -488769,6 +488934,8 @@ static constexpr RustFFI::DomHooks s_rust_dom_hooks {
     .inserted_into_connected_children = RustDOMHooks::inserted_into_connected_children,
     .run_post_connection_steps = RustDOMHooks::run_post_connection_steps,
     .schedule_list_item_renumbering = RustDOMHooks::schedule_list_item_renumbering,
+    .schedule_list_item_renumbering_for_list_owner = RustDOMHooks::schedule_list_item_renumbering_for_list_owner,
+    .list_box_options_changed = RustDOMHooks::list_box_options_changed,
     .begin_removing_all_children = RustDOMHooks::begin_removing_all_children,
     .end_removing_all_children = RustDOMHooks::end_removing_all_children,
     .prepare_removal = RustDOMHooks::prepare_removal,
@@ -489875,73 +490042,73 @@ FILE: Libraries/LibWeb/DOM/NodeClasses.json
                 "HTML::HTMLElement": {
                     "HTML::HTMLAnchorElement": {},
                     "HTML::HTMLAreaElement": {},
-                    "HTML::HTMLBRElement": {},
+                    "HTML::HTMLBRElement": "shell",
                     "HTML::HTMLBaseElement": {},
                     "HTML::HTMLBodyElement": {},
                     "HTML::HTMLButtonElement": {},
                     "HTML::HTMLCanvasElement": {},
-                    "HTML::HTMLDListElement": {},
-                    "HTML::HTMLDataElement": {},
+                    "HTML::HTMLDListElement": "shell",
+                    "HTML::HTMLDataElement": "shell",
                     "HTML::HTMLDataListElement": {},
                     "HTML::HTMLDetailsElement": {},
                     "HTML::HTMLDialogElement": {},
-                    "HTML::HTMLDirectoryElement": {},
-                    "HTML::HTMLDivElement": {},
+                    "HTML::HTMLDirectoryElement": "shell",
+                    "HTML::HTMLDivElement": "shell",
                     "HTML::HTMLFieldSetElement": {},
-                    "HTML::HTMLFontElement": {},
+                    "HTML::HTMLFontElement": "shell",
                     "HTML::HTMLFormElement": {},
                     "HTML::HTMLFrameSetElement": {},
-                    "HTML::HTMLHRElement": {},
-                    "HTML::HTMLHeadElement": {},
-                    "HTML::HTMLHeadingElement": {},
+                    "HTML::HTMLHRElement": "shell",
+                    "HTML::HTMLHeadElement": "shell",
+                    "HTML::HTMLHeadingElement": "shell",
                     "HTML::HTMLHtmlElement": {},
                     "HTML::HTMLImageElement": {},
                     "HTML::HTMLInputElement": {},
-                    "HTML::HTMLLIElement": {},
+                    "HTML::HTMLLIElement": "shell",
                     "HTML::HTMLLabelElement": {},
                     "HTML::HTMLLegendElement": {},
                     "HTML::HTMLLinkElement": {},
                     "HTML::HTMLMapElement": {},
-                    "HTML::HTMLMarqueeElement": {},
+                    "HTML::HTMLMarqueeElement": "shell",
                     "HTML::HTMLMediaElement": {
                         "HTML::HTMLAudioElement": {},
                         "HTML::HTMLVideoElement": {}
                     },
-                    "HTML::HTMLMenuElement": {},
+                    "HTML::HTMLMenuElement": "shell",
                     "HTML::HTMLMetaElement": {},
                     "HTML::HTMLMeterElement": {},
-                    "HTML::HTMLModElement": {},
-                    "HTML::HTMLOListElement": {},
-                    "HTML::HTMLOptGroupElement": {},
+                    "HTML::HTMLModElement": "shell",
+                    "HTML::HTMLOListElement": "shell",
+                    "HTML::HTMLOptGroupElement": "shell",
                     "HTML::HTMLOptionElement": {},
                     "HTML::HTMLOutputElement": {},
-                    "HTML::HTMLParagraphElement": {},
-                    "HTML::HTMLParamElement": {},
-                    "HTML::HTMLPictureElement": {},
-                    "HTML::HTMLPreElement": {},
+                    "HTML::HTMLParagraphElement": "shell",
+                    "HTML::HTMLParamElement": "shell",
+                    "HTML::HTMLPictureElement": "shell",
+                    "HTML::HTMLPreElement": "shell",
                     "HTML::HTMLProgressElement": {},
-                    "HTML::HTMLQuoteElement": {},
+                    "HTML::HTMLQuoteElement": "shell",
                     "HTML::HTMLScriptElement": {},
                     "HTML::HTMLSelectElement": {},
                     "HTML::HTMLSelectedContentElement": {},
                     "HTML::HTMLSlotElement": {},
                     "HTML::HTMLSourceElement": {},
-                    "HTML::HTMLSpanElement": {},
+                    "HTML::HTMLSpanElement": "shell",
                     "HTML::HTMLStyleElement": {},
                     "HTML::HTMLSummaryElement": {},
-                    "HTML::HTMLTableCaptionElement": {},
+                    "HTML::HTMLTableCaptionElement": "shell",
                     "HTML::HTMLTableCellElement": {},
-                    "HTML::HTMLTableColElement": {},
+                    "HTML::HTMLTableColElement": "shell",
                     "HTML::HTMLTableElement": {},
                     "HTML::HTMLTableRowElement": {},
                     "HTML::HTMLTableSectionElement": {},
                     "HTML::HTMLTemplateElement": {},
                     "HTML::HTMLTextAreaElement": {},
-                    "HTML::HTMLTimeElement": {},
+                    "HTML::HTMLTimeElement": "shell",
                     "HTML::HTMLTitleElement": {},
                     "HTML::HTMLTrackElement": {},
-                    "HTML::HTMLUListElement": {},
-                    "HTML::HTMLUnknownElement": {},
+                    "HTML::HTMLUListElement": "shell",
+                    "HTML::HTMLUnknownElement": "shell",
                     "HTML::NavigableContainer": {
                         "HTML::HTMLEmbedElement": {},
                         "HTML::HTMLFrameElement": {},
@@ -489951,8 +490118,8 @@ FILE: Libraries/LibWeb/DOM/NodeClasses.json
                 },
                 "MathML::MathMLElement": {
                     "MathML::MathMLAnchorElement": {},
-                    "MathML::MathMLMiElement": {},
-                    "MathML::MathMLMspaceElement": {}
+                    "MathML::MathMLMiElement": "non-IDL shell",
+                    "MathML::MathMLMspaceElement": "non-IDL shell"
                 },
                 "SVG::SVGElement": {
                     "SVG::SVGAnimationElement": {
@@ -493311,7 +493478,7 @@ constexpr CSS::SelectorFFI::FfiDomSelectorCallbacks dom_selector_callbacks {
         return directionality.raw_identity(); },
     .heading_level = [](Node const* element) -> u32 {
         auto const* heading = as_if<HTML::HTMLHeadingElement>(element_from_ffi(element));
-        return heading ? heading->heading_level() : 0;
+        return heading ? heading->computed_heading_level() : 0;
     },
     .has_custom_state = [](Node const* element, size_t state) {
         auto states = element_from_ffi(element).custom_state_set();
@@ -509450,8 +509617,16 @@ CSSPixels font_size_to_pixel_size(Utf16View const& font_size, CSSPixels medium_f
     auto keyword = CSS::keyword_from_string(font_size);
 
     // If that failed, try to interpret it as a legacy font size (e.g. 1 through 7)
-    if (!keyword.has_value())
-        keyword = HTML::HTMLFontElement::parse_legacy_font_size(font_size);
+    if (!keyword.has_value()) {
+        u16 legacy_font_size = 0;
+        CSS::ComputedValuesFFI::FfiUtf16View view {
+            .latin1 = font_size.has_latin1_storage() ? font_size.latin1_span().data() : nullptr,
+            .utf16 = font_size.has_latin1_storage() ? nullptr : reinterpret_cast<u16 const*>(font_size.utf16_span().data()),
+            .length = font_size.length_in_code_units(),
+        };
+        if (CSS::ComputedValuesFFI::rust_parse_legacy_font_size(view, &legacy_font_size))
+            keyword = static_cast<CSS::Keyword>(legacy_font_size);
+    }
 
     // If that also failed, give up
     auto pixel_size = medium_font_size;
@@ -548973,7 +549148,6 @@ FILE: Libraries/LibWeb/HTML/HTMLBodyElement.h
 
 #pragma once
 
-#include <LibWeb/ARIA/Roles.h>
 #include <LibWeb/HTML/HTMLElement.h>
 #include <LibWeb/HTML/WindowEventHandlers.h>
 
@@ -548990,9 +549164,6 @@ public:
     virtual void attribute_changed(Utf16FlyString const& name, Optional<Utf16String> const& old_value, Optional<Utf16String> const& value, Optional<Utf16FlyString> const& namespace_) override;
     virtual bool is_presentational_hint(Utf16FlyString const&) const override;
     virtual void apply_presentational_hints(Vector<CSS::StyleProperty>&) const override;
-
-    // https://www.w3.org/TR/html-aria/#el-body
-    virtual Optional<ARIA::Role> default_role() const override { return ARIA::Role::generic; }
 
 private:
     explicit HTMLBodyElement(DOM::RustMadePrefix);
@@ -549028,67 +549199,6 @@ interface HTMLBodyElement : HTMLElement {
 };
 
 HTMLBodyElement includes WindowEventHandlers;
-
-FILE: Libraries/LibWeb/HTML/HTMLBRElement.cpp
-/*
- * Copyright (c) 2018-2021, Andreas Kling <andreas@ladybird.org>
- *
- * SPDX-License-Identifier: BSD-2-Clause
- */
-
-#include <LibGC/Heap.h>
-#include <LibWeb/CSS/StyleValues/DisplayStyleValue.h>
-#include <LibWeb/DOM/Document.h>
-#include <LibWeb/HTML/HTMLBRElement.h>
-#include <LibWeb/Layout/Box.h>
-#include <LibWeb/Layout/LayoutRustBridge.h>
-
-namespace Web::HTML {
-
-HTMLBRElement::HTMLBRElement(DOM::VtableProbe probe)
-    : HTMLElement(probe)
-{
-}
-
-bool HTMLBRElement::represents_empty_line(Layout::BegunRead const& read) const
-{
-    auto const* layout_node = this->layout_node(read);
-    if (!layout_node || !layout_node->containing_block())
-        return false;
-    return Layout::RustFFI::layout_script_forced_break_ends_empty_line(layout_node->document_host(),
-        Layout::Node::slot_id(layout_node->containing_block()), Layout::Node::slot_id(layout_node));
-}
-
-}
-
-FILE: Libraries/LibWeb/HTML/HTMLBRElement.h
-/*
- * Copyright (c) 2018-2020, Andreas Kling <andreas@ladybird.org>
- *
- * SPDX-License-Identifier: BSD-2-Clause
- */
-
-#pragma once
-
-#include <LibWeb/HTML/HTMLElement.h>
-
-namespace Web::HTML {
-
-class HTMLBRElement final : public HTMLElement {
-    WEB_WRAPPABLE(HTMLBRElement, HTMLElement);
-    friend struct DOM::RustElementObjectHooks;
-
-public:
-    // Whether this <br> renders an empty line, i.e. nothing else renders between the start of its line and the <br>
-    // itself. Such a <br> hosts a caret position on its parent, at its child index.
-    bool represents_empty_line(Layout::BegunRead const& read) const;
-
-private:
-    explicit HTMLBRElement(DOM::VtableProbe);
-    virtual ~HTMLBRElement() override = default;
-};
-
-}
 
 FILE: Libraries/LibWeb/HTML/HTMLBRElement.idl
 // https://html.spec.whatwg.org/multipage/semantics.html#htmlbrelement
@@ -549461,7 +549571,6 @@ FILE: Libraries/LibWeb/HTML/HTMLButtonElement.h
 #pragma once
 
 #include <AK/Utf16View.h>
-#include <LibWeb/ARIA/Roles.h>
 #include <LibWeb/HTML/HTMLElement.h>
 #include <LibWeb/HTML/PopoverTargetAttributes.h>
 
@@ -549520,9 +549629,6 @@ public:
     // ^HTMLElement
     // https://html.spec.whatwg.org/multipage/forms.html#category-label
     virtual bool is_labelable() const override { return true; }
-
-    // https://www.w3.org/TR/html-aria/#el-button
-    virtual Optional<ARIA::Role> default_role() const override { return ARIA::Role::button; }
 
     Utf16String value() const;
     virtual Utf16String form_value() const override { return value(); }
@@ -550467,53 +550573,6 @@ interface HTMLCanvasElement : HTMLElement {
 
 callback BlobCallback = undefined (Blob? blob);
 
-FILE: Libraries/LibWeb/HTML/HTMLDataElement.cpp
-/*
- * Copyright (c) 2020, the SerenityOS developers.
- *
- * SPDX-License-Identifier: BSD-2-Clause
- */
-
-#include <LibWeb/HTML/HTMLDataElement.h>
-
-namespace Web::HTML {
-
-HTMLDataElement::HTMLDataElement(DOM::VtableProbe probe)
-    : HTMLElement(probe)
-{
-}
-
-}
-
-FILE: Libraries/LibWeb/HTML/HTMLDataElement.h
-/*
- * Copyright (c) 2020, the SerenityOS developers.
- *
- * SPDX-License-Identifier: BSD-2-Clause
- */
-
-#pragma once
-
-#include <LibWeb/ARIA/Roles.h>
-#include <LibWeb/HTML/HTMLElement.h>
-
-namespace Web::HTML {
-
-class HTMLDataElement final : public HTMLElement {
-    WEB_WRAPPABLE(HTMLDataElement, HTMLElement);
-    friend struct DOM::RustElementObjectHooks;
-
-public:
-    // https://www.w3.org/TR/html-aria/#el-data
-    virtual Optional<ARIA::Role> default_role() const override { return ARIA::Role::generic; }
-
-private:
-    explicit HTMLDataElement(DOM::VtableProbe);
-    virtual ~HTMLDataElement() override = default;
-};
-
-}
-
 FILE: Libraries/LibWeb/HTML/HTMLDataElement.idl
 // https://html.spec.whatwg.org/multipage/semantics.html#htmldataelement
 [Exposed=Window]
@@ -550629,7 +550688,6 @@ FILE: Libraries/LibWeb/HTML/HTMLDataListElement.h
 
 #pragma once
 
-#include <LibWeb/ARIA/Roles.h>
 #include <LibWeb/DOM/HTMLCollection.h>
 #include <LibWeb/Export.h>
 #include <LibWeb/HTML/HTMLElement.h>
@@ -550641,8 +550699,6 @@ class WEB_API HTMLDataListElement final : public HTMLElement {
 
 public:
     virtual ~HTMLDataListElement() override;
-
-    virtual Optional<ARIA::Role> default_role() const override { return ARIA::Role::listbox; }
 
     GC::Ref<DOM::HTMLCollection> options();
 
@@ -551006,7 +551062,6 @@ FILE: Libraries/LibWeb/HTML/HTMLDetailsElement.h
 #pragma once
 
 #include <AK/Optional.h>
-#include <LibWeb/ARIA/Roles.h>
 #include <LibWeb/HTML/HTMLElement.h>
 #include <LibWeb/HTML/ToggleTaskTracker.h>
 #include <LibWeb/WebIDL/ExceptionOr.h>
@@ -551018,9 +551073,6 @@ class HTMLDetailsElement final : public HTMLElement {
 
 public:
     virtual ~HTMLDetailsElement() override;
-
-    // https://www.w3.org/TR/html-aria/#el-details
-    virtual Optional<ARIA::Role> default_role() const override { return ARIA::Role::group; }
 
     bool is_default_summary(HTMLSummaryElement const& summary) const;
 
@@ -551794,7 +551846,6 @@ FILE: Libraries/LibWeb/HTML/HTMLDialogElement.h
 #pragma once
 
 #include <AK/Forward.h>
-#include <LibWeb/ARIA/Roles.h>
 #include <LibWeb/HTML/HTMLElement.h>
 #include <LibWeb/HTML/ToggleTaskTracker.h>
 
@@ -551828,9 +551879,6 @@ public:
     void request_close(Optional<Utf16String> return_value);
 
     static void light_dismiss_open_dialogs(UIEvents::PointerEvent const&, GC::Ptr<DOM::Node>);
-
-    // https://www.w3.org/TR/html-aria/#el-dialog
-    virtual Optional<ARIA::Role> default_role() const override { return ARIA::Role::dialog; }
 
     bool is_modal() const { return m_is_modal; }
     void set_is_modal(bool);
@@ -551897,50 +551945,6 @@ interface HTMLDialogElement : HTMLElement {
 
 };
 
-FILE: Libraries/LibWeb/HTML/HTMLDirectoryElement.cpp
-/*
- * Copyright (c) 2020, the SerenityOS developers.
- *
- * SPDX-License-Identifier: BSD-2-Clause
- */
-
-#include <LibWeb/HTML/HTMLDirectoryElement.h>
-#include <LibWeb/HTML/Window.h>
-
-namespace Web::HTML {
-
-HTMLDirectoryElement::HTMLDirectoryElement(DOM::VtableProbe probe)
-    : HTMLElement(probe)
-{
-}
-
-}
-
-FILE: Libraries/LibWeb/HTML/HTMLDirectoryElement.h
-/*
- * Copyright (c) 2020, the SerenityOS developers.
- *
- * SPDX-License-Identifier: BSD-2-Clause
- */
-
-#pragma once
-
-#include <LibWeb/HTML/HTMLElement.h>
-
-namespace Web::HTML {
-
-// NOTE: This element is marked as obsolete, but is still listed as required by the specification.
-class HTMLDirectoryElement final : public HTMLElement {
-    WEB_WRAPPABLE(HTMLDirectoryElement, HTMLElement);
-    friend struct DOM::RustElementObjectHooks;
-
-private:
-    explicit HTMLDirectoryElement(DOM::VtableProbe);
-    virtual ~HTMLDirectoryElement() override = default;
-};
-
-}
-
 FILE: Libraries/LibWeb/HTML/HTMLDirectoryElement.idl
 // https://html.spec.whatwg.org/multipage/semantics.html#htmldirectoryelement
 [Exposed=Window]
@@ -551952,38 +551956,6 @@ interface HTMLDirectoryElement : HTMLElement {
 
 };
 
-FILE: Libraries/LibWeb/HTML/HTMLDivElement.h
-/*
- * Copyright (c) 2020, the SerenityOS developers.
- *
- * SPDX-License-Identifier: BSD-2-Clause
- */
-
-#pragma once
-
-#include <LibWeb/ARIA/Roles.h>
-#include <LibWeb/HTML/HTMLElement.h>
-
-namespace Web::HTML {
-
-class HTMLDivElement : public HTMLElement {
-    WEB_WRAPPABLE(HTMLDivElement, HTMLElement);
-    friend struct DOM::RustElementObjectHooks;
-
-public:
-    // https://www.w3.org/TR/html-aria/#el-div
-    virtual Optional<ARIA::Role> default_role() const override { return ARIA::Role::generic; }
-
-protected:
-    explicit HTMLDivElement(DOM::VtableProbe probe)
-        : HTMLElement(probe)
-    {
-    }
-    virtual ~HTMLDivElement() override = default;
-};
-
-}
-
 FILE: Libraries/LibWeb/HTML/HTMLDivElement.idl
 // https://html.spec.whatwg.org/multipage/semantics.html#htmldivelement
 [Exposed=Window]
@@ -551994,49 +551966,6 @@ interface HTMLDivElement : HTMLElement {
     [CEReactions, Reflect] attribute DOMString align;
 
 };
-
-FILE: Libraries/LibWeb/HTML/HTMLDListElement.cpp
-/*
- * Copyright (c) 2020, the SerenityOS developers.
- *
- * SPDX-License-Identifier: BSD-2-Clause
- */
-
-#include <LibWeb/HTML/HTMLDListElement.h>
-#include <LibWeb/HTML/Window.h>
-
-namespace Web::HTML {
-
-HTMLDListElement::HTMLDListElement(DOM::VtableProbe probe)
-    : HTMLElement(probe)
-{
-}
-
-}
-
-FILE: Libraries/LibWeb/HTML/HTMLDListElement.h
-/*
- * Copyright (c) 2020, the SerenityOS developers.
- *
- * SPDX-License-Identifier: BSD-2-Clause
- */
-
-#pragma once
-
-#include <LibWeb/HTML/HTMLElement.h>
-
-namespace Web::HTML {
-
-class HTMLDListElement final : public HTMLElement {
-    WEB_WRAPPABLE(HTMLDListElement, HTMLElement);
-    friend struct DOM::RustElementObjectHooks;
-
-private:
-    explicit HTMLDListElement(DOM::VtableProbe);
-    virtual ~HTMLDListElement() override = default;
-};
-
-}
 
 FILE: Libraries/LibWeb/HTML/HTMLDListElement.idl
 // https://html.spec.whatwg.org/multipage/semantics.html#htmldlistelement
@@ -552157,6 +552086,7 @@ FILE: Libraries/LibWeb/HTML/HTMLElement.cpp
 #include <LibWeb/HTML/HTMLBodyElement.h>
 #include <LibWeb/HTML/HTMLDialogElement.h>
 #include <LibWeb/HTML/HTMLElement.h>
+#include <LibWeb/HTML/HTMLHeadingElement.h>
 #include <LibWeb/HTML/HTMLImageElement.h>
 #include <LibWeb/HTML/HTMLInputElement.h>
 #include <LibWeb/HTML/HTMLLabelElement.h>
@@ -553583,6 +553513,11 @@ Optional<Utf16String> HTMLElement::internal_content_attribute(Utf16FlyString con
 // https://html.spec.whatwg.org/multipage/dom.html#wai-aria
 Optional<Utf16String> HTMLElement::default_aria_state_or_property_value(Utf16FlyString const& state_or_property) const
 {
+    // https://w3c.github.io/html-aam/#el-h1-h6
+    // NB: The default aria-level of a heading element is the number in its tag name.
+    if (state_or_property == ARIA::AttributeNames::aria_level && is<HTMLHeadingElement>(*this))
+        return Utf16String::formatted("{}", local_name().code_unit_at(1) - '0');
+
     // Similarly, for a custom element element, the default ARIA state and property semantics, for a state or property
     // named stateOrProperty, are determined as follows:
     if (!is_custom())
@@ -553647,8 +553582,126 @@ Optional<GC::RootVector<GC::Ref<DOM::Element>>> HTMLElement::default_aria_state_
     return {};
 }
 
+// The default ARIA role of every element of the class `class_id`, for a class whose elements all have the same one.
+static Optional<ARIA::Role> default_role_of_class(DOM::NodeClassId class_id)
+{
+    using enum DOM::NodeClassId;
+    switch (class_id) {
+    // https://www.w3.org/TR/html-aria/#el-body
+    case HTMLBodyElement:
+        return ARIA::Role::generic;
+    // https://www.w3.org/TR/html-aria/#el-button
+    case HTMLButtonElement:
+        return ARIA::Role::button;
+    // https://www.w3.org/TR/html-aria/#el-data
+    case HTMLDataElement:
+        return ARIA::Role::generic;
+    case HTMLDataListElement:
+        return ARIA::Role::listbox;
+    // https://www.w3.org/TR/html-aria/#el-details
+    case HTMLDetailsElement:
+        return ARIA::Role::group;
+    // https://www.w3.org/TR/html-aria/#el-dialog
+    case HTMLDialogElement:
+        return ARIA::Role::dialog;
+    // https://www.w3.org/TR/html-aria/#el-div
+    case HTMLDivElement:
+        return ARIA::Role::generic;
+    case HTMLFieldSetElement:
+        return ARIA::Role::group;
+    // https://www.w3.org/TR/html-aria/#el-form
+    case HTMLFormElement:
+        return ARIA::Role::form;
+    // https://www.w3.org/TR/html-aria/#el-h1-h6
+    case HTMLHeadingElement:
+        return ARIA::Role::heading;
+    // https://www.w3.org/TR/html-aria/#el-hr
+    case HTMLHRElement:
+        return ARIA::Role::separator;
+    // https://www.w3.org/TR/html-aria/#el-html
+    case HTMLHtmlElement:
+        return ARIA::Role::document;
+    // https://www.w3.org/TR/html-aria/#el-menu
+    case HTMLMenuElement:
+        return ARIA::Role::list;
+    // https://www.w3.org/TR/html-aria/#el-meter
+    case HTMLMeterElement:
+        return ARIA::Role::meter;
+    // https://www.w3.org/TR/html-aria/#el-ol
+    case HTMLOListElement:
+        return ARIA::Role::list;
+    // https://www.w3.org/TR/html-aria/#el-optgroup
+    case HTMLOptGroupElement:
+        return ARIA::Role::group;
+    // https://www.w3.org/TR/html-aria/#el-output
+    case HTMLOutputElement:
+        return ARIA::Role::status;
+    // https://www.w3.org/TR/html-aria/#el-p
+    case HTMLParagraphElement:
+        return ARIA::Role::paragraph;
+    // https://www.w3.org/TR/html-aria/#el-pre
+    case HTMLPreElement:
+        return ARIA::Role::generic;
+    // https://www.w3.org/TR/html-aria/#el-progress
+    case HTMLProgressElement:
+        return ARIA::Role::progressbar;
+    // https://www.w3.org/TR/html-aria/#el-selectedcontent
+    case HTMLSelectedContentElement:
+        return ARIA::Role::generic;
+    // https://www.w3.org/TR/html-aria/#el-span
+    case HTMLSpanElement:
+        return ARIA::Role::generic;
+    // https://www.w3.org/TR/html-aria/#el-details
+    case HTMLSummaryElement:
+        return ARIA::Role::button;
+    // https://www.w3.org/TR/html-aria/#el-caption
+    case HTMLTableCaptionElement:
+        return ARIA::Role::caption;
+    // https://www.w3.org/TR/html-aria/#el-table
+    case HTMLTableElement:
+        return ARIA::Role::table;
+    // https://www.w3.org/TR/html-aria/#el-tr
+    case HTMLTableRowElement:
+        return ARIA::Role::row;
+    // https://www.w3.org/TR/html-aria/#el-tbody
+    // https://www.w3.org/TR/html-aria/#el-tfoot
+    // https://www.w3.org/TR/html-aria/#el-thead
+    case HTMLTableSectionElement:
+        return ARIA::Role::rowgroup;
+    // https://www.w3.org/TR/html-aria/#el-textarea
+    case HTMLTextAreaElement:
+        return ARIA::Role::textbox;
+    // https://www.w3.org/TR/html-aria/#el-time
+    case HTMLTimeElement:
+        return ARIA::Role::time;
+    // https://www.w3.org/TR/html-aria/#el-ul
+    case HTMLUListElement:
+        return ARIA::Role::list;
+    default:
+        return {};
+    }
+}
+
 Optional<ARIA::Role> HTMLElement::default_role() const
 {
+    // NB: A class whose elements' default role hangs on nothing but their class has no default_role() of its own. Being
+    //     a customized built-in element changes none of those roles.
+    if (auto role = default_role_of_class(node_class_id()); role.has_value())
+        return role;
+
+    // https://www.w3.org/TR/html-aria/#el-li
+    if (is_html_li_element()) {
+        for (auto ancestor = parent_element(); ancestor; ancestor = ancestor->parent_element()) {
+            if (ancestor->role_or_default() == ARIA::Role::list)
+                return ARIA::Role::listitem;
+        }
+        // https://w3c.github.io/core-aam/#roleMappingComputedRole
+        // When an element has a role but is not contained in the required context (for example, an orphaned listitem
+        // without the required accessible parent of role list), User Agents MUST ignore the role token, and return the
+        // computedrole as if the ignored role token had not been included.
+        return ARIA::Role::none;
+    }
+
     // https://html.spec.whatwg.org/multipage/dom.html#wai-aria
     // In addition to the rules there, for a custom element element, the default ARIA role semantics are determined as
     // follows:
@@ -553689,12 +553742,18 @@ Optional<ARIA::Role> HTMLElement::default_role() const
     // https://www.w3.org/TR/html-aria/#el-bdo
     if (local_name() == TagNames::bdo)
         return ARIA::Role::generic;
+    // https://www.w3.org/TR/html-aria/#el-blockquote
+    if (local_name() == TagNames::blockquote)
+        return ARIA::Role::blockquote;
     // https://www.w3.org/TR/html-aria/#el-code
     if (local_name() == TagNames::code)
         return ARIA::Role::code;
     // https://w3c.github.io/html-aam/#el-dd
     if (local_name() == TagNames::dd)
         return ARIA::Role::definition;
+    // https://www.w3.org/TR/html-aria/#el-del
+    if (local_name() == TagNames::del)
+        return ARIA::Role::deletion;
     // https://wpt.fyi/results/html-aam/dir-role.tentative.html
     if (local_name() == TagNames::dir)
         return ARIA::Role::list;
@@ -553740,6 +553799,9 @@ Optional<ARIA::Role> HTMLElement::default_role() const
     // https://www.w3.org/TR/html-aria/#el-i
     if (local_name() == TagNames::i)
         return ARIA::Role::generic;
+    // https://www.w3.org/TR/html-aria/#el-ins
+    if (local_name() == TagNames::ins)
+        return ARIA::Role::insertion;
     // https://www.w3.org/TR/html-aria/#el-main
     if (local_name() == TagNames::main)
         return ARIA::Role::main;
@@ -553749,6 +553811,9 @@ Optional<ARIA::Role> HTMLElement::default_role() const
     // https://www.w3.org/TR/html-aria/#el-nav
     if (local_name() == TagNames::nav)
         return ARIA::Role::navigation;
+    // https://www.w3.org/TR/html-aria/#el-q
+    if (local_name() == TagNames::q)
+        return ARIA::Role::generic;
     // https://www.w3.org/TR/html-aria/#el-s
     if (local_name() == TagNames::s)
         return ARIA::Role::deletion;
@@ -555614,7 +555679,6 @@ interface HTMLElement : Element {
     boolean togglePopover(optional (TogglePopoverOptions or boolean) options = {});
     [CEReactions] attribute DOMString? popover;
 
-    // FIXME: Should be `[CEReactions, Reflect, ReflectRange=(0, 8)]`
     [CEReactions, Reflect, ReflectRange=(0, 8)] attribute unsigned long headingOffset;
     [CEReactions, Reflect] attribute boolean headingReset;
 
@@ -556363,7 +556427,6 @@ FILE: Libraries/LibWeb/HTML/HTMLFieldSetElement.h
 #pragma once
 
 #include <AK/Utf16FlyString.h>
-#include <LibWeb/ARIA/Roles.h>
 #include <LibWeb/DOM/HTMLCollection.h>
 #include <LibWeb/HTML/HTMLElement.h>
 
@@ -556394,8 +556457,6 @@ public:
 
     // https://html.spec.whatwg.org/multipage/forms.html#category-autocapitalize
     virtual bool is_autocapitalize_and_autocorrect_inheriting() const override { return true; }
-
-    virtual Optional<ARIA::Role> default_role() const override { return ARIA::Role::group; }
 
     void refresh_disabled_state_of_descendant_form_controls();
 
@@ -556433,135 +556494,6 @@ interface HTMLFieldSetElement : HTMLElement {
     boolean reportValidity();
     undefined setCustomValidity(DOMString error);
 };
-
-FILE: Libraries/LibWeb/HTML/HTMLFontElement.cpp
-/*
- * Copyright (c) 2018-2020, Andreas Kling <andreas@ladybird.org>
- *
- * SPDX-License-Identifier: BSD-2-Clause
- */
-
-#include <LibWeb/CSS/PropertyID.h>
-#include <LibWeb/HTML/HTMLFontElement.h>
-#include <LibWebCommon/Infra/CharacterTypes.h>
-
-namespace Web::HTML {
-
-enum class Mode {
-    RelativePlus,
-    RelativeMinus,
-    Absolute,
-};
-
-// https://html.spec.whatwg.org/multipage/rendering.html#rules-for-parsing-a-legacy-font-size
-Optional<CSS::Keyword> HTMLFontElement::parse_legacy_font_size(Utf16View input)
-{
-    // 1. Let input be the attribute's value.
-    // 2. Let position be a pointer into input, initially pointing at the start of the string.
-    size_t position = 0;
-
-    // 3. Skip ASCII whitespace within input given position.
-    while (position < input.length_in_code_units() && Web::Infra::is_ascii_whitespace(input.code_unit_at(position)))
-        ++position;
-
-    // 4. If position is past the end of input, there is no presentational hint. Return.
-    if (position == input.length_in_code_units())
-        return {};
-
-    // 5. If the character at position is a U+002B PLUS SIGN character (+), then let mode be relative-plus, and advance position to the next character. Otherwise, if the character at position is a U+002D HYPHEN-MINUS character (-), then let mode be relative-minus, and advance position to the next character. Otherwise, let mode be absolute.
-    Mode mode { Mode::Absolute };
-
-    if (input.code_unit_at(position) == '+') {
-        mode = Mode::RelativePlus;
-        ++position;
-    } else if (input.code_unit_at(position) == '-') {
-        mode = Mode::RelativeMinus;
-        ++position;
-    }
-
-    // 6. Collect a sequence of code points that are ASCII digits from input given position, and let digits be the resulting sequence.
-    size_t start_index = position;
-    while (position < input.length_in_code_units() && is_ascii_digit(input.code_unit_at(position)))
-        ++position;
-
-    auto digits = input.substring_view(start_index, position - start_index);
-    auto value_or_empty = digits.to_number<i32>();
-
-    // 7. If digits is the empty string, there is no presentational hint. Return.
-    if (!value_or_empty.has_value())
-        return {};
-
-    // 8. Interpret digits as a base-ten integer. Let value be the resulting number.
-    auto value = value_or_empty.release_value();
-
-    // 9. If mode is relative-plus, then increment value by 3. If mode is relative-minus, then let value be the result of subtracting value from 3.
-    if (mode == Mode::RelativePlus)
-        value += 3;
-    else if (mode == Mode::RelativeMinus)
-        value = 3 - value;
-
-    // 10. If value is greater than 7, let it be 7.
-    if (value > 7)
-        value = 7;
-
-    // 11. If value is less than 1, let it be 1.
-    if (value < 1)
-        value = 1;
-
-    // 12. Set the 'font-size' property to the keyword corresponding to the value of value according to the following table:
-    switch (value) {
-    case 1:
-        return CSS::Keyword::XSmall;
-    case 2:
-        return CSS::Keyword::Small;
-    case 3:
-        return CSS::Keyword::Medium;
-    case 4:
-        return CSS::Keyword::Large;
-    case 5:
-        return CSS::Keyword::XLarge;
-    case 6:
-        return CSS::Keyword::XxLarge;
-    case 7:
-        return CSS::Keyword::XxxLarge;
-    default:
-        VERIFY_NOT_REACHED();
-    }
-}
-
-HTMLFontElement::HTMLFontElement(DOM::VtableProbe probe)
-    : HTMLElement(probe)
-{
-}
-
-}
-
-FILE: Libraries/LibWeb/HTML/HTMLFontElement.h
-/*
- * Copyright (c) 2018-2020, Andreas Kling <andreas@ladybird.org>
- *
- * SPDX-License-Identifier: BSD-2-Clause
- */
-
-#pragma once
-
-#include <LibWeb/HTML/HTMLElement.h>
-
-namespace Web::HTML {
-
-class HTMLFontElement final : public HTMLElement {
-    WEB_WRAPPABLE(HTMLFontElement, HTMLElement);
-    friend struct DOM::RustElementObjectHooks;
-
-public:
-    static Optional<CSS::Keyword> parse_legacy_font_size(Utf16View);
-
-private:
-    explicit HTMLFontElement(DOM::VtableProbe);
-    virtual ~HTMLFontElement() override = default;
-};
-
-}
 
 FILE: Libraries/LibWeb/HTML/HTMLFontElement.idl
 // https://html.spec.whatwg.org/multipage/semantics.html#htmlfontelement
@@ -558131,7 +558063,6 @@ FILE: Libraries/LibWeb/HTML/HTMLFormElement.h
 
 #include <AK/Time.h>
 #include <AK/Utf16View.h>
-#include <LibWeb/ARIA/Roles.h>
 #include <LibWeb/HTML/HTMLElement.h>
 #include <LibWeb/HTML/UserNavigationInvolvement.h>
 #include <LibWebCommon/HTML/HistoryHandlingBehavior.h>
@@ -558212,9 +558143,6 @@ public:
     bool interactively_validate_constraints();
     WebIDL::ExceptionOr<bool> check_validity();
     WebIDL::ExceptionOr<bool> report_validity();
-
-    // https://www.w3.org/TR/html-aria/#el-form
-    virtual Optional<ARIA::Role> default_role() const override { return ARIA::Role::form; }
 
     // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#constructing-entry-list
     bool constructing_entry_list() const { return m_constructing_entry_list; }
@@ -558949,48 +558877,6 @@ interface HTMLFrameSetElement : HTMLElement {
 
 HTMLFrameSetElement includes WindowEventHandlers;
 
-FILE: Libraries/LibWeb/HTML/HTMLHeadElement.cpp
-/*
- * Copyright (c) 2018-2020, Andreas Kling <andreas@ladybird.org>
- *
- * SPDX-License-Identifier: BSD-2-Clause
- */
-
-#include <LibWeb/HTML/HTMLHeadElement.h>
-
-namespace Web::HTML {
-
-HTMLHeadElement::HTMLHeadElement(DOM::VtableProbe probe)
-    : HTMLElement(probe)
-{
-}
-
-}
-
-FILE: Libraries/LibWeb/HTML/HTMLHeadElement.h
-/*
- * Copyright (c) 2018-2020, Andreas Kling <andreas@ladybird.org>
- *
- * SPDX-License-Identifier: BSD-2-Clause
- */
-
-#pragma once
-
-#include <LibWeb/HTML/HTMLElement.h>
-
-namespace Web::HTML {
-
-class HTMLHeadElement final : public HTMLElement {
-    WEB_WRAPPABLE(HTMLHeadElement, HTMLElement);
-    friend struct DOM::RustElementObjectHooks;
-
-private:
-    explicit HTMLHeadElement(DOM::VtableProbe);
-    virtual ~HTMLHeadElement() override = default;
-};
-
-}
-
 FILE: Libraries/LibWeb/HTML/HTMLHeadElement.idl
 // https://html.spec.whatwg.org/multipage/semantics.html#htmlheadelement
 [Exposed=Window]
@@ -558999,83 +558885,6 @@ interface HTMLHeadElement : HTMLElement {
     [HTMLConstructor] constructor();
 
 };
-
-FILE: Libraries/LibWeb/HTML/HTMLHeadingElement.cpp
-/*
- * Copyright (c) 2018-2020, Andreas Kling <andreas@ladybird.org>
- * Copyright (c) 2025, Sam Atkins <sam@ladybird.org>
- *
- * SPDX-License-Identifier: BSD-2-Clause
- */
-
-#include <LibWeb/DOM/Document.h>
-#include <LibWeb/HTML/HTMLHeadingElement.h>
-
-namespace Web::HTML {
-
-HTMLHeadingElement::HTMLHeadingElement(DOM::RustMadePrefix prefix)
-    : HTMLElement(prefix)
-{
-}
-
-HTMLHeadingElement::~HTMLHeadingElement() = default;
-
-// https://html.spec.whatwg.org/multipage/sections.html#heading-level
-WebIDL::UnsignedLong HTMLHeadingElement::heading_level() const
-{
-    // h1–h6 elements have a heading level, which is given by getting the element's computed heading level.
-    if (m_dom_tree_version_for_cached_heading_level != dom_tree_version()) {
-        m_dom_tree_version_for_cached_heading_level = dom_tree_version();
-        m_cached_heading_level = computed_heading_level();
-    }
-    return m_cached_heading_level;
-}
-
-}
-
-FILE: Libraries/LibWeb/HTML/HTMLHeadingElement.h
-/*
- * Copyright (c) 2018-2020, Andreas Kling <andreas@ladybird.org>
- * Copyright (c) 2025, Sam Atkins <sam@ladybird.org>
- *
- * SPDX-License-Identifier: BSD-2-Clause
- */
-
-#pragma once
-
-#include <LibWeb/ARIA/Roles.h>
-#include <LibWeb/HTML/HTMLElement.h>
-
-namespace Web::HTML {
-
-class HTMLHeadingElement final : public HTMLElement {
-    WEB_WRAPPABLE(HTMLHeadingElement, HTMLElement);
-
-public:
-    virtual ~HTMLHeadingElement() override;
-
-    // https://www.w3.org/TR/html-aria/#el-h1-h6
-    virtual Optional<ARIA::Role> default_role() const override { return ARIA::Role::heading; }
-
-    WebIDL::UnsignedLong heading_level() const;
-
-    virtual Optional<Utf16String> aria_level() const override
-    {
-        if (auto const attr = get_attribute(ARIA::AttributeNames::aria_level); attr.has_value())
-            return attr;
-
-        // Implicit defaults to the number in the element's tag name.
-        return Utf16String::formatted("{}", local_name().code_unit_at(1) - '0');
-    }
-
-private:
-    explicit HTMLHeadingElement(DOM::RustMadePrefix);
-
-    mutable WebIDL::UnsignedLong m_cached_heading_level { 0 };
-    mutable Optional<u64> m_dom_tree_version_for_cached_heading_level;
-};
-
-}
 
 FILE: Libraries/LibWeb/HTML/HTMLHeadingElement.idl
 // https://html.spec.whatwg.org/multipage/semantics.html#htmlheadingelement
@@ -559088,38 +558897,6 @@ interface HTMLHeadingElement : HTMLElement {
     [CEReactions, Reflect] attribute DOMString align;
 
 };
-
-FILE: Libraries/LibWeb/HTML/HTMLHRElement.h
-/*
- * Copyright (c) 2018-2020, Andreas Kling <andreas@ladybird.org>
- *
- * SPDX-License-Identifier: BSD-2-Clause
- */
-
-#pragma once
-
-#include <LibWeb/ARIA/Roles.h>
-#include <LibWeb/HTML/HTMLElement.h>
-
-namespace Web::HTML {
-
-class HTMLHRElement final : public HTMLElement {
-    WEB_WRAPPABLE(HTMLHRElement, HTMLElement);
-    friend struct DOM::RustElementObjectHooks;
-
-public:
-    // https://www.w3.org/TR/html-aria/#el-hr
-    virtual Optional<ARIA::Role> default_role() const override { return ARIA::Role::separator; }
-
-private:
-    explicit HTMLHRElement(DOM::VtableProbe probe)
-        : HTMLElement(probe)
-    {
-    }
-    virtual ~HTMLHRElement() override = default;
-};
-
-}
 
 FILE: Libraries/LibWeb/HTML/HTMLHRElement.idl
 // https://html.spec.whatwg.org/multipage/grouping-content.html#htmlhrelement
@@ -559195,7 +558972,6 @@ FILE: Libraries/LibWeb/HTML/HTMLHtmlElement.h
 
 #pragma once
 
-#include <LibWeb/ARIA/Roles.h>
 #include <LibWeb/Export.h>
 #include <LibWeb/HTML/HTMLElement.h>
 
@@ -559209,9 +558985,6 @@ public:
     // Being the document's body is one of the facts a layout row is built with, and which child is the body moves
     // with this element's children. Called wherever they move.
     void publish_body_construction_facts();
-
-    // https://www.w3.org/TR/html-aria/#el-html
-    virtual Optional<ARIA::Role> default_role() const override { return ARIA::Role::document; }
 
 private:
     explicit HTMLHtmlElement(DOM::VtableProbe);
@@ -568827,98 +568600,6 @@ interface HTMLLegendElement : HTMLElement {
     [CEReactions, Reflect] attribute DOMString align;
 };
 
-FILE: Libraries/LibWeb/HTML/HTMLLIElement.cpp
-/*
- * Copyright (c) 2020, the SerenityOS developers.
- *
- * SPDX-License-Identifier: BSD-2-Clause
- */
-
-#include <LibWeb/HTML/HTMLLIElement.h>
-#include <LibWeb/HTML/Numbers.h>
-#include <LibWeb/HTML/Window.h>
-
-namespace Web::HTML {
-
-HTMLLIElement::HTMLLIElement(DOM::VtableProbe probe)
-    : HTMLElement(probe)
-{
-}
-
-void HTMLLIElement::attribute_changed(Utf16FlyString const& local_name, Optional<Utf16String> const& old_value, Optional<Utf16String> const& value, Optional<Utf16FlyString> const& namespace_)
-{
-    Base::attribute_changed(local_name, old_value, value, namespace_);
-
-    if (local_name == HTML::AttributeNames::value)
-        schedule_list_item_renumber_for_list_owner();
-}
-
-// https://html.spec.whatwg.org/multipage/grouping-content.html#dom-li-value
-WebIDL::Long HTMLLIElement::value()
-{
-    // The value IDL attribute must reflect the value of the value content attribute.
-    // NOTE: This is equivalent to the code that would be generated by the IDL generator if we used [Reflect] on the value attribute.
-    //       We don't do that in this case, since this method is used elsewhere.
-    auto content_attribute_value = get_attribute(AttributeNames::value).value_or("0"_utf16);
-    if (auto maybe_number = HTML::parse_integer(content_attribute_value); maybe_number.has_value())
-        return *maybe_number;
-    return 0;
-}
-
-void HTMLLIElement::set_value(WebIDL::Long value)
-{
-    set_attribute_value(AttributeNames::value, Utf16String::number(value));
-}
-
-}
-
-FILE: Libraries/LibWeb/HTML/HTMLLIElement.h
-/*
- * Copyright (c) 2020, the SerenityOS developers.
- *
- * SPDX-License-Identifier: BSD-2-Clause
- */
-
-#pragma once
-
-#include <AK/GenericShorthands.h>
-#include <LibWeb/HTML/HTMLElement.h>
-#include <LibWeb/HTML/HTMLOListElement.h>
-#include <LibWeb/HTML/HTMLUListElement.h>
-#include <LibWebCommon/WebIDL/Types.h>
-
-namespace Web::HTML {
-
-class HTMLLIElement final : public HTMLElement {
-    WEB_WRAPPABLE(HTMLLIElement, HTMLElement);
-    friend struct DOM::RustElementObjectHooks;
-
-public:
-    // https://www.w3.org/TR/html-aria/#el-li
-    virtual Optional<ARIA::Role> default_role() const override
-    {
-        for (auto ancestor = parent_element(); ancestor; ancestor = ancestor->parent_element()) {
-            if (ancestor->role_or_default() == ARIA::Role::list)
-                return ARIA::Role::listitem;
-        }
-        // https://w3c.github.io/core-aam/#roleMappingComputedRole
-        // When an element has a role but is not contained in the required context (for example, an orphaned listitem
-        // without the required accessible parent of role list), User Agents MUST ignore the role token, and return the
-        // computedrole as if the ignored role token had not been included.
-        return ARIA::Role::none;
-    }
-
-    WebIDL::Long value();
-    void set_value(WebIDL::Long value);
-
-private:
-    explicit HTMLLIElement(DOM::VtableProbe);
-    virtual ~HTMLLIElement() override = default;
-    virtual void attribute_changed(Utf16FlyString const& local_name, Optional<Utf16String> const& old_value, Optional<Utf16String> const& value, Optional<Utf16FlyString> const& namespace_) override;
-};
-
-}
-
 FILE: Libraries/LibWeb/HTML/HTMLLIElement.idl
 // https://html.spec.whatwg.org/multipage/grouping-content.html#htmllielement
 [Exposed=Window]
@@ -568926,7 +568607,7 @@ interface HTMLLIElement : HTMLElement {
 
     [HTMLConstructor] constructor();
 
-    [CEReactions] attribute long value;
+    [CEReactions, Reflect] attribute long value;
 
     // Obsolete
     [CEReactions, Reflect] attribute DOMString type;
@@ -571252,98 +570933,6 @@ interface HTMLMapElement : HTMLElement {
 
 };
 
-FILE: Libraries/LibWeb/HTML/HTMLMarqueeElement.cpp
-/*
- * Copyright (c) 2020, the SerenityOS developers.
- * Copyright (c) 2024, Jamie Mansfield <jmansfield@cadixdev.org>
- *
- * SPDX-License-Identifier: BSD-2-Clause
- */
-
-#include <LibWeb/HTML/HTMLMarqueeElement.h>
-#include <LibWeb/HTML/Numbers.h>
-
-namespace Web::HTML {
-
-HTMLMarqueeElement::HTMLMarqueeElement(DOM::VtableProbe probe)
-    : HTMLElement(probe)
-{
-}
-
-// https://html.spec.whatwg.org/multipage/obsolete.html#dom-marquee-scrollamount
-WebIDL::UnsignedLong HTMLMarqueeElement::scroll_amount()
-{
-    // The scrollAmount IDL attribute must reflect the scrollamount content attribute. The default value is 6.
-    if (auto scroll_amount_string = get_attribute(HTML::AttributeNames::scrollamount); scroll_amount_string.has_value()) {
-        if (auto scroll_amount = parse_non_negative_integer(*scroll_amount_string); scroll_amount.has_value() && *scroll_amount <= 2147483647)
-            return *scroll_amount;
-    }
-    return 6;
-}
-
-// https://html.spec.whatwg.org/multipage/obsolete.html#dom-marquee-scrollamount
-void HTMLMarqueeElement::set_scroll_amount(WebIDL::UnsignedLong value)
-{
-    if (value > 2147483647)
-        value = 6;
-    set_attribute_value(HTML::AttributeNames::scrollamount, Utf16String::number(value));
-}
-
-// https://html.spec.whatwg.org/multipage/obsolete.html#dom-marquee-scrolldelay
-WebIDL::UnsignedLong HTMLMarqueeElement::scroll_delay()
-{
-    // The scrollDelay IDL attribute must reflect the scrolldelay content attribute. The default value is 85.
-    if (auto scroll_delay_string = get_attribute(HTML::AttributeNames::scrolldelay); scroll_delay_string.has_value()) {
-        if (auto scroll_delay = parse_non_negative_integer(*scroll_delay_string); scroll_delay.has_value() && *scroll_delay <= 2147483647)
-            return *scroll_delay;
-    }
-    return 85;
-}
-
-// https://html.spec.whatwg.org/multipage/obsolete.html#dom-marquee-scrolldelay
-void HTMLMarqueeElement::set_scroll_delay(WebIDL::UnsignedLong value)
-{
-    if (value > 2147483647)
-        value = 85;
-    set_attribute_value(HTML::AttributeNames::scrolldelay, Utf16String::number(value));
-}
-
-}
-
-FILE: Libraries/LibWeb/HTML/HTMLMarqueeElement.h
-/*
- * Copyright (c) 2020, the SerenityOS developers.
- * Copyright (c) 2024, Jamie Mansfield <jmansfield@cadixdev.org>
- *
- * SPDX-License-Identifier: BSD-2-Clause
- */
-
-#pragma once
-
-#include <LibWeb/HTML/HTMLElement.h>
-#include <LibWebCommon/WebIDL/Types.h>
-
-namespace Web::HTML {
-
-// NOTE: This element is marked as obsolete, but is still listed as required by the specification.
-class HTMLMarqueeElement final : public HTMLElement {
-    WEB_WRAPPABLE(HTMLMarqueeElement, HTMLElement);
-    friend struct DOM::RustElementObjectHooks;
-
-public:
-    WebIDL::UnsignedLong scroll_amount();
-    void set_scroll_amount(WebIDL::UnsignedLong);
-
-    WebIDL::UnsignedLong scroll_delay();
-    void set_scroll_delay(WebIDL::UnsignedLong);
-
-private:
-    explicit HTMLMarqueeElement(DOM::VtableProbe);
-    virtual ~HTMLMarqueeElement() override = default;
-};
-
-}
-
 FILE: Libraries/LibWeb/HTML/HTMLMarqueeElement.idl
 // https://html.spec.whatwg.org/multipage/obsolete.html#htmlmarqueeelement
 [Exposed=Window]
@@ -571357,8 +570946,8 @@ interface HTMLMarqueeElement : HTMLElement {
     [CEReactions, Reflect] attribute DOMString height;
     [CEReactions, Reflect] attribute unsigned long hspace;
     [FIXME, CEReactions] attribute long loop;
-    [CEReactions] attribute unsigned long scrollAmount;
-    [CEReactions] attribute unsigned long scrollDelay;
+    [CEReactions, Reflect, ReflectDefault=6] attribute unsigned long scrollAmount;
+    [CEReactions, Reflect, ReflectDefault=85] attribute unsigned long scrollDelay;
     [CEReactions, Reflect=truespeed] attribute boolean trueSpeed;
     [CEReactions, Reflect] attribute unsigned long vspace;
     [CEReactions, Reflect] attribute DOMString width;
@@ -576487,53 +576076,6 @@ interface HTMLMediaElement : HTMLElement {
     TextTrack addTextTrack(TextTrackKind kind, optional DOMString label = "", optional DOMString language = "");
 };
 
-FILE: Libraries/LibWeb/HTML/HTMLMenuElement.cpp
-/*
- * Copyright (c) 2020, the SerenityOS developers.
- *
- * SPDX-License-Identifier: BSD-2-Clause
- */
-
-#include <LibWeb/HTML/HTMLMenuElement.h>
-
-namespace Web::HTML {
-
-HTMLMenuElement::HTMLMenuElement(DOM::VtableProbe probe)
-    : HTMLElement(probe)
-{
-}
-
-}
-
-FILE: Libraries/LibWeb/HTML/HTMLMenuElement.h
-/*
- * Copyright (c) 2020, the SerenityOS developers.
- *
- * SPDX-License-Identifier: BSD-2-Clause
- */
-
-#pragma once
-
-#include <LibWeb/ARIA/Roles.h>
-#include <LibWeb/HTML/HTMLElement.h>
-
-namespace Web::HTML {
-
-class HTMLMenuElement final : public HTMLElement {
-    WEB_WRAPPABLE(HTMLMenuElement, HTMLElement);
-    friend struct DOM::RustElementObjectHooks;
-
-public:
-    // https://www.w3.org/TR/html-aria/#el-menu
-    virtual Optional<ARIA::Role> default_role() const override { return ARIA::Role::list; }
-
-private:
-    explicit HTMLMenuElement(DOM::VtableProbe);
-    virtual ~HTMLMenuElement() override = default;
-};
-
-}
-
 FILE: Libraries/LibWeb/HTML/HTMLMenuElement.idl
 // https://html.spec.whatwg.org/multipage/grouping-content.html#htmlmenuelement
 [Exposed=Window]
@@ -577122,7 +576664,6 @@ FILE: Libraries/LibWeb/HTML/HTMLMeterElement.h
 
 #pragma once
 
-#include <LibWeb/ARIA/Roles.h>
 #include <LibWeb/HTML/HTMLElement.h>
 
 namespace Web::HTML {
@@ -577155,9 +576696,6 @@ public:
     // https://html.spec.whatwg.org/multipage/rendering.html#the-meter-element-2
     // The meter element is a devolvable widget.
     virtual bool is_devolvable_widget() const override { return true; }
-
-    // https://www.w3.org/TR/html-aria/#el-meter
-    virtual Optional<ARIA::Role> default_role() const override { return ARIA::Role::meter; }
 
     enum class ValueState : u8 {
         Optimal,
@@ -577197,64 +576735,6 @@ interface HTMLMeterElement : HTMLElement {
     [CEReactions] attribute double optimum;
     readonly attribute NodeList labels;
 };
-
-FILE: Libraries/LibWeb/HTML/HTMLModElement.cpp
-/*
- * Copyright (c) 2020, the SerenityOS developers.
- *
- * SPDX-License-Identifier: BSD-2-Clause
- */
-
-#include <AK/Assertions.h>
-#include <LibWeb/HTML/HTMLModElement.h>
-
-namespace Web::HTML {
-
-HTMLModElement::HTMLModElement(DOM::VtableProbe probe)
-    : HTMLElement(probe)
-{
-}
-
-Optional<ARIA::Role> HTMLModElement::default_role() const
-{
-    // https://www.w3.org/TR/html-aria/#el-del
-    if (local_name() == TagNames::del)
-        return ARIA::Role::deletion;
-    // https://www.w3.org/TR/html-aria/#el-ins
-    if (local_name() == TagNames::ins)
-        return ARIA::Role::insertion;
-    VERIFY_NOT_REACHED();
-}
-
-}
-
-FILE: Libraries/LibWeb/HTML/HTMLModElement.h
-/*
- * Copyright (c) 2020, the SerenityOS developers.
- *
- * SPDX-License-Identifier: BSD-2-Clause
- */
-
-#pragma once
-
-#include <LibWeb/ARIA/Roles.h>
-#include <LibWeb/HTML/HTMLElement.h>
-
-namespace Web::HTML {
-
-class HTMLModElement final : public HTMLElement {
-    WEB_WRAPPABLE(HTMLModElement, HTMLElement);
-    friend struct DOM::RustElementObjectHooks;
-
-public:
-    virtual Optional<ARIA::Role> default_role() const override;
-
-private:
-    explicit HTMLModElement(DOM::VtableProbe);
-    virtual ~HTMLModElement() override = default;
-};
-
-}
 
 FILE: Libraries/LibWeb/HTML/HTMLModElement.idl
 // https://html.spec.whatwg.org/multipage/edits.html#htmlmodelement
@@ -578101,75 +577581,6 @@ partial interface HTMLObjectElement {
     [CEReactions, Reflect, LegacyNullToEmptyString] attribute DOMString border;
 };
 
-FILE: Libraries/LibWeb/HTML/HTMLOListElement.cpp
-/*
- * Copyright (c) 2020, the SerenityOS developers.
- *
- * SPDX-License-Identifier: BSD-2-Clause
- */
-
-#include <LibWeb/HTML/AttributeNames.h>
-#include <LibWeb/HTML/HTMLOListElement.h>
-#include <LibWeb/HTML/Numbers.h>
-#include <LibWebCommon/WebIDL/Types.h>
-
-namespace Web::HTML {
-
-HTMLOListElement::HTMLOListElement(DOM::VtableProbe probe)
-    : HTMLElement(probe)
-{
-}
-
-// https://html.spec.whatwg.org/multipage/grouping-content.html#dom-ol-start
-WebIDL::Long HTMLOListElement::start()
-{
-    // The start IDL attribute must reflect the content attribute of the same name, with a default value of 1.
-    auto content_attribute_value = get_attribute(AttributeNames::start).value_or("1"_utf16);
-    if (auto maybe_number = HTML::parse_integer(content_attribute_value); maybe_number.has_value())
-        return *maybe_number;
-    return 1;
-}
-
-void HTMLOListElement::set_start(WebIDL::Long start)
-{
-    set_attribute_value(AttributeNames::start, Utf16String::number(start));
-}
-
-}
-
-FILE: Libraries/LibWeb/HTML/HTMLOListElement.h
-/*
- * Copyright (c) 2020, the SerenityOS developers.
- *
- * SPDX-License-Identifier: BSD-2-Clause
- */
-
-#pragma once
-
-#include <LibWeb/ARIA/Roles.h>
-#include <LibWeb/HTML/HTMLElement.h>
-#include <LibWebCommon/WebIDL/Types.h>
-
-namespace Web::HTML {
-
-class HTMLOListElement final : public HTMLElement {
-    WEB_WRAPPABLE(HTMLOListElement, HTMLElement);
-    friend struct DOM::RustElementObjectHooks;
-
-public:
-    // https://www.w3.org/TR/html-aria/#el-ol
-    virtual Optional<ARIA::Role> default_role() const override { return ARIA::Role::list; }
-
-    WebIDL::Long start();
-    void set_start(WebIDL::Long start);
-
-private:
-    explicit HTMLOListElement(DOM::VtableProbe);
-    virtual ~HTMLOListElement() override = default;
-};
-
-}
-
 FILE: Libraries/LibWeb/HTML/HTMLOListElement.idl
 // https://html.spec.whatwg.org/multipage/grouping-content.html#htmlolistelement
 [Exposed=Window]
@@ -578178,79 +577589,13 @@ interface HTMLOListElement : HTMLElement {
     [HTMLConstructor] constructor();
 
     [CEReactions, Reflect] attribute boolean reversed;
-    [CEReactions] attribute long start;
+    [CEReactions, Reflect, ReflectDefault=1] attribute long start;
     [CEReactions, Reflect] attribute DOMString type;
 
     // Obsolete
     [CEReactions, Reflect] attribute boolean compact;
 
 };
-
-FILE: Libraries/LibWeb/HTML/HTMLOptGroupElement.cpp
-/*
- * Copyright (c) 2020, the SerenityOS developers.
- *
- * SPDX-License-Identifier: BSD-2-Clause
- */
-
-#include <LibWeb/HTML/HTMLOptGroupElement.h>
-#include <LibWeb/HTML/HTMLOptionElement.h>
-#include <LibWeb/HTML/HTMLSelectElement.h>
-
-namespace Web::HTML {
-
-HTMLOptGroupElement::HTMLOptGroupElement(DOM::VtableProbe probe)
-    : HTMLElement(probe)
-{
-}
-
-void HTMLOptGroupElement::attribute_changed(Utf16FlyString const& name, Optional<Utf16String> const& old_value, Optional<Utf16String> const& value, Optional<Utf16FlyString> const& namespace_)
-{
-    Base::attribute_changed(name, old_value, value, namespace_);
-
-    // NB: The rows of a list box show the label of the group, leave out a hidden group, and gray out the options of a
-    //     disabled one.
-    if (namespace_.has_value() || old_value == value)
-        return;
-    if (name == AttributeNames::label || name == AttributeNames::hidden || name == AttributeNames::disabled) {
-        if (auto* select = as_if<HTMLSelectElement>(parent()))
-            select->list_box_options_did_change();
-    }
-}
-
-}
-
-FILE: Libraries/LibWeb/HTML/HTMLOptGroupElement.h
-/*
- * Copyright (c) 2020, the SerenityOS developers.
- *
- * SPDX-License-Identifier: BSD-2-Clause
- */
-
-#pragma once
-
-#include <LibWeb/ARIA/Roles.h>
-#include <LibWeb/Export.h>
-#include <LibWeb/HTML/HTMLElement.h>
-
-namespace Web::HTML {
-
-class WEB_API HTMLOptGroupElement final : public HTMLElement {
-    WEB_WRAPPABLE(HTMLOptGroupElement, HTMLElement);
-    friend struct DOM::RustElementObjectHooks;
-
-public:
-    // https://www.w3.org/TR/html-aria/#el-optgroup
-    virtual Optional<ARIA::Role> default_role() const override { return ARIA::Role::group; }
-
-private:
-    explicit HTMLOptGroupElement(DOM::VtableProbe);
-    virtual ~HTMLOptGroupElement() override = default;
-
-    virtual void attribute_changed(Utf16FlyString const& name, Optional<Utf16String> const& old_value, Optional<Utf16String> const& value, Optional<Utf16FlyString> const& namespace_) override;
-};
-
-}
 
 FILE: Libraries/LibWeb/HTML/HTMLOptGroupElement.idl
 // https://html.spec.whatwg.org/multipage/form-elements.html#htmloptgroupelement
@@ -580482,7 +579827,6 @@ FILE: Libraries/LibWeb/HTML/HTMLOutputElement.h
 #include <AK/Utf16FlyString.h>
 #include <AK/Utf16String.h>
 #include <AK/Utf16View.h>
-#include <LibWeb/ARIA/Roles.h>
 #include <LibWeb/HTML/HTMLElement.h>
 
 namespace Web::HTML {
@@ -580528,9 +579872,6 @@ public:
     virtual void reset_algorithm() override;
     virtual void clear_algorithm() override;
 
-    // https://www.w3.org/TR/html-aria/#el-output
-    virtual Optional<ARIA::Role> default_role() const override { return ARIA::Role::status; }
-
 private:
     explicit HTMLOutputElement(DOM::RustMadePrefix);
     virtual void visit_edges(Cell::Visitor& visitor) override;
@@ -580568,38 +579909,6 @@ interface HTMLOutputElement : HTMLElement {
     readonly attribute NodeList labels;
 };
 
-FILE: Libraries/LibWeb/HTML/HTMLParagraphElement.h
-/*
- * Copyright (c) 2020, the SerenityOS developers.
- *
- * SPDX-License-Identifier: BSD-2-Clause
- */
-
-#pragma once
-
-#include <LibWeb/ARIA/Roles.h>
-#include <LibWeb/HTML/HTMLElement.h>
-
-namespace Web::HTML {
-
-class HTMLParagraphElement final : public HTMLElement {
-    WEB_WRAPPABLE(HTMLParagraphElement, HTMLElement);
-    friend struct DOM::RustElementObjectHooks;
-
-public:
-    // https://www.w3.org/TR/html-aria/#el-p
-    virtual Optional<ARIA::Role> default_role() const override { return ARIA::Role::paragraph; }
-
-private:
-    explicit HTMLParagraphElement(DOM::VtableProbe probe)
-        : HTMLElement(probe)
-    {
-    }
-    virtual ~HTMLParagraphElement() override = default;
-};
-
-}
-
 FILE: Libraries/LibWeb/HTML/HTMLParagraphElement.idl
 // https://html.spec.whatwg.org/multipage/semantics.html#htmlparagraphelement
 [Exposed=Window]
@@ -580611,48 +579920,6 @@ interface HTMLParagraphElement : HTMLElement {
     [CEReactions, Reflect] attribute DOMString align;
 
 };
-
-FILE: Libraries/LibWeb/HTML/HTMLParamElement.cpp
-/*
- * Copyright (c) 2020, the SerenityOS developers.
- *
- * SPDX-License-Identifier: BSD-2-Clause
- */
-
-#include <LibWeb/HTML/HTMLParamElement.h>
-
-namespace Web::HTML {
-
-HTMLParamElement::HTMLParamElement(DOM::VtableProbe probe)
-    : HTMLElement(probe)
-{
-}
-
-}
-
-FILE: Libraries/LibWeb/HTML/HTMLParamElement.h
-/*
- * Copyright (c) 2020, the SerenityOS developers.
- *
- * SPDX-License-Identifier: BSD-2-Clause
- */
-
-#pragma once
-
-#include <LibWeb/HTML/HTMLElement.h>
-
-namespace Web::HTML {
-
-class HTMLParamElement final : public HTMLElement {
-    WEB_WRAPPABLE(HTMLParamElement, HTMLElement);
-    friend struct DOM::RustElementObjectHooks;
-
-private:
-    explicit HTMLParamElement(DOM::VtableProbe);
-    virtual ~HTMLParamElement() override = default;
-};
-
-}
 
 FILE: Libraries/LibWeb/HTML/HTMLParamElement.idl
 // https://html.spec.whatwg.org/multipage/obsolete.html#htmlparamelement
@@ -580668,48 +579935,6 @@ interface HTMLParamElement : HTMLElement {
 
 };
 
-FILE: Libraries/LibWeb/HTML/HTMLPictureElement.cpp
-/*
- * Copyright (c) 2020, the SerenityOS developers.
- *
- * SPDX-License-Identifier: BSD-2-Clause
- */
-
-#include <LibWeb/HTML/HTMLPictureElement.h>
-
-namespace Web::HTML {
-
-HTMLPictureElement::HTMLPictureElement(DOM::VtableProbe probe)
-    : HTMLElement(probe)
-{
-}
-
-}
-
-FILE: Libraries/LibWeb/HTML/HTMLPictureElement.h
-/*
- * Copyright (c) 2020, the SerenityOS developers.
- *
- * SPDX-License-Identifier: BSD-2-Clause
- */
-
-#pragma once
-
-#include <LibWeb/HTML/HTMLElement.h>
-
-namespace Web::HTML {
-
-class HTMLPictureElement final : public HTMLElement {
-    WEB_WRAPPABLE(HTMLPictureElement, HTMLElement);
-    friend struct DOM::RustElementObjectHooks;
-
-private:
-    explicit HTMLPictureElement(DOM::VtableProbe);
-    virtual ~HTMLPictureElement() override = default;
-};
-
-}
-
 FILE: Libraries/LibWeb/HTML/HTMLPictureElement.idl
 // https://html.spec.whatwg.org/multipage/embedded-content.html#htmlpictureelement
 [Exposed=Window]
@@ -580718,39 +579943,6 @@ interface HTMLPictureElement : HTMLElement {
     [HTMLConstructor] constructor();
 
 };
-
-FILE: Libraries/LibWeb/HTML/HTMLPreElement.h
-/*
- * Copyright (c) 2020, the SerenityOS developers.
- *
- * SPDX-License-Identifier: BSD-2-Clause
- */
-
-#pragma once
-
-#include <LibWeb/ARIA/Roles.h>
-#include <LibWeb/HTML/HTMLElement.h>
-#include <LibWebCommon/WebIDL/Types.h>
-
-namespace Web::HTML {
-
-class HTMLPreElement final : public HTMLElement {
-    WEB_WRAPPABLE(HTMLPreElement, HTMLElement);
-    friend struct DOM::RustElementObjectHooks;
-
-public:
-    // https://www.w3.org/TR/html-aria/#el-pre
-    virtual Optional<ARIA::Role> default_role() const override { return ARIA::Role::generic; }
-
-private:
-    explicit HTMLPreElement(DOM::VtableProbe probe)
-        : HTMLElement(probe)
-    {
-    }
-    virtual ~HTMLPreElement() override = default;
-};
-
-}
 
 FILE: Libraries/LibWeb/HTML/HTMLPreElement.idl
 // https://html.spec.whatwg.org/multipage/grouping-content.html#htmlpreelement
@@ -580906,7 +580098,6 @@ FILE: Libraries/LibWeb/HTML/HTMLProgressElement.h
 
 #pragma once
 
-#include <LibWeb/ARIA/Roles.h>
 #include <LibWeb/HTML/HTMLElement.h>
 
 namespace Web::HTML {
@@ -580934,9 +580125,6 @@ public:
     // https://html.spec.whatwg.org/multipage/rendering.html#the-progress-element-2
     // The progress element is a devolvable widget.
     virtual bool is_devolvable_widget() const override { return true; }
-
-    // https://www.w3.org/TR/html-aria/#el-progress
-    virtual Optional<ARIA::Role> default_role() const override { return ARIA::Role::progressbar; }
 
 private:
     explicit HTMLProgressElement(DOM::RustMadePrefix);
@@ -580969,64 +580157,6 @@ interface HTMLProgressElement : HTMLElement {
     readonly attribute double position;
     readonly attribute NodeList labels;
 };
-
-FILE: Libraries/LibWeb/HTML/HTMLQuoteElement.cpp
-/*
- * Copyright (c) 2020, the SerenityOS developers.
- *
- * SPDX-License-Identifier: BSD-2-Clause
- */
-
-#include <AK/Assertions.h>
-#include <LibWeb/ARIA/Roles.h>
-#include <LibWeb/HTML/HTMLQuoteElement.h>
-
-namespace Web::HTML {
-
-HTMLQuoteElement::HTMLQuoteElement(DOM::VtableProbe probe)
-    : HTMLElement(probe)
-{
-}
-
-Optional<ARIA::Role> HTMLQuoteElement::default_role() const
-{
-    // https://www.w3.org/TR/html-aria/#el-blockquote
-    if (local_name() == TagNames::blockquote)
-        return ARIA::Role::blockquote;
-    // https://www.w3.org/TR/html-aria/#el-q
-    if (local_name() == TagNames::q)
-        return ARIA::Role::generic;
-    VERIFY_NOT_REACHED();
-}
-
-}
-
-FILE: Libraries/LibWeb/HTML/HTMLQuoteElement.h
-/*
- * Copyright (c) 2020, the SerenityOS developers.
- *
- * SPDX-License-Identifier: BSD-2-Clause
- */
-
-#pragma once
-
-#include <LibWeb/HTML/HTMLElement.h>
-
-namespace Web::HTML {
-
-class HTMLQuoteElement final : public HTMLElement {
-    WEB_WRAPPABLE(HTMLQuoteElement, HTMLElement);
-    friend struct DOM::RustElementObjectHooks;
-
-public:
-    virtual Optional<ARIA::Role> default_role() const override;
-
-private:
-    explicit HTMLQuoteElement(DOM::VtableProbe);
-    virtual ~HTMLQuoteElement() override = default;
-};
-
-}
 
 FILE: Libraries/LibWeb/HTML/HTMLQuoteElement.idl
 // https://html.spec.whatwg.org/multipage/grouping-content.html#htmlquoteelement
@@ -581576,7 +580706,6 @@ FILE: Libraries/LibWeb/HTML/HTMLSelectedContentElement.h
 
 #pragma once
 
-#include <LibWeb/ARIA/Roles.h>
 #include <LibWeb/HTML/HTMLElement.h>
 
 namespace Web::HTML {
@@ -581587,9 +580716,6 @@ class HTMLSelectedContentElement final : public HTMLElement {
 
 public:
     virtual ~HTMLSelectedContentElement() override;
-
-    // https://www.w3.org/TR/html-aria/#el-selectedcontent
-    virtual Optional<ARIA::Role> default_role() const override { return ARIA::Role::generic; }
 
     // https://html.spec.whatwg.org/multipage/form-elements.html#clear-a-selectedcontent
     void clear_selectedcontent();
@@ -583656,53 +582782,6 @@ interface HTMLSourceElement : HTMLElement {
 
 };
 
-FILE: Libraries/LibWeb/HTML/HTMLSpanElement.cpp
-/*
- * Copyright (c) 2020, the SerenityOS developers.
- *
- * SPDX-License-Identifier: BSD-2-Clause
- */
-
-#include <LibWeb/HTML/HTMLSpanElement.h>
-
-namespace Web::HTML {
-
-HTMLSpanElement::HTMLSpanElement(DOM::VtableProbe probe)
-    : HTMLElement(probe)
-{
-}
-
-}
-
-FILE: Libraries/LibWeb/HTML/HTMLSpanElement.h
-/*
- * Copyright (c) 2020, the SerenityOS developers.
- *
- * SPDX-License-Identifier: BSD-2-Clause
- */
-
-#pragma once
-
-#include <LibWeb/ARIA/Roles.h>
-#include <LibWeb/HTML/HTMLElement.h>
-
-namespace Web::HTML {
-
-class HTMLSpanElement final : public HTMLElement {
-    WEB_WRAPPABLE(HTMLSpanElement, HTMLElement);
-    friend struct DOM::RustElementObjectHooks;
-
-public:
-    // https://www.w3.org/TR/html-aria/#el-span
-    virtual Optional<ARIA::Role> default_role() const override { return ARIA::Role::generic; }
-
-private:
-    explicit HTMLSpanElement(DOM::VtableProbe);
-    virtual ~HTMLSpanElement() override = default;
-};
-
-}
-
 FILE: Libraries/LibWeb/HTML/HTMLSpanElement.idl
 // https://html.spec.whatwg.org/multipage/text-level-semantics.html#htmlspanelement
 [Exposed=Window]
@@ -583970,7 +583049,6 @@ FILE: Libraries/LibWeb/HTML/HTMLSummaryElement.h
 
 #pragma once
 
-#include <LibWeb/ARIA/Roles.h>
 #include <LibWeb/HTML/HTMLElement.h>
 
 namespace Web::HTML {
@@ -583980,9 +583058,6 @@ class HTMLSummaryElement final : public HTMLElement {
     friend struct DOM::RustElementObjectHooks;
 
 public:
-    // https://www.w3.org/TR/html-aria/#el-details
-    virtual Optional<ARIA::Role> default_role() const override { return ARIA::Role::button; }
-
     bool is_summary_for_its_parent_details() const;
 
     virtual bool has_activation_behavior() const override;
@@ -583992,38 +583067,6 @@ public:
 private:
     explicit HTMLSummaryElement(DOM::VtableProbe);
     virtual ~HTMLSummaryElement() override = default;
-};
-
-}
-
-FILE: Libraries/LibWeb/HTML/HTMLTableCaptionElement.h
-/*
- * Copyright (c) 2020, the SerenityOS developers.
- *
- * SPDX-License-Identifier: BSD-2-Clause
- */
-
-#pragma once
-
-#include <LibWeb/ARIA/Roles.h>
-#include <LibWeb/HTML/HTMLElement.h>
-
-namespace Web::HTML {
-
-class HTMLTableCaptionElement final : public HTMLElement {
-    WEB_WRAPPABLE(HTMLTableCaptionElement, HTMLElement);
-    friend struct DOM::RustElementObjectHooks;
-
-public:
-    // https://www.w3.org/TR/html-aria/#el-caption
-    virtual Optional<ARIA::Role> default_role() const override { return ARIA::Role::caption; }
-
-private:
-    explicit HTMLTableCaptionElement(DOM::VtableProbe probe)
-        : HTMLElement(probe)
-    {
-    }
-    virtual ~HTMLTableCaptionElement() override = default;
 };
 
 }
@@ -584386,77 +583429,6 @@ interface HTMLTableCellElement : HTMLElement {
 
 };
 
-FILE: Libraries/LibWeb/HTML/HTMLTableColElement.cpp
-/*
- * Copyright (c) 2020, the SerenityOS developers.
- *
- * SPDX-License-Identifier: BSD-2-Clause
- */
-
-#include <LibWeb/HTML/HTMLTableColElement.h>
-#include <LibWeb/HTML/Numbers.h>
-
-namespace Web::HTML {
-
-HTMLTableColElement::HTMLTableColElement(DOM::VtableProbe probe)
-    : HTMLElement(probe)
-{
-}
-
-// https://html.spec.whatwg.org/multipage/tables.html#dom-colgroup-span
-WebIDL::UnsignedLong HTMLTableColElement::span() const
-{
-    // The span IDL attribute must reflect the content attribute of the same name. It is clamped to the range [1, 1000], and its default value is 1.
-    if (auto span_string = get_attribute(HTML::AttributeNames::span); span_string.has_value()) {
-        if (auto span_digits = parse_non_negative_integer_digits(*span_string); span_digits.has_value()) {
-            auto span = span_digits->to_number<i64>();
-            // NOTE: If span has no value at this point, the value must be larger than NumericLimits<i64>::max(), so return the maximum value of 1000.
-            if (!span.has_value())
-                return 1000;
-            return clamp(*span, 1, 1000);
-        }
-    }
-    return 1;
-}
-
-void HTMLTableColElement::set_span(unsigned int value)
-{
-    if (value > 2147483647)
-        value = 1;
-    set_attribute_value(HTML::AttributeNames::span, Utf16String::number(value));
-}
-
-}
-
-FILE: Libraries/LibWeb/HTML/HTMLTableColElement.h
-/*
- * Copyright (c) 2020, the SerenityOS developers.
- *
- * SPDX-License-Identifier: BSD-2-Clause
- */
-
-#pragma once
-
-#include <LibWeb/HTML/HTMLElement.h>
-#include <LibWebCommon/WebIDL/Types.h>
-
-namespace Web::HTML {
-
-class HTMLTableColElement final : public HTMLElement {
-    WEB_WRAPPABLE(HTMLTableColElement, HTMLElement);
-    friend struct DOM::RustElementObjectHooks;
-
-public:
-    WebIDL::UnsignedLong span() const;
-    void set_span(WebIDL::UnsignedLong);
-
-private:
-    explicit HTMLTableColElement(DOM::VtableProbe);
-    virtual ~HTMLTableColElement() override = default;
-};
-
-}
-
 FILE: Libraries/LibWeb/HTML/HTMLTableColElement.idl
 // https://html.spec.whatwg.org/multipage/tables.html#htmltablecolelement
 [Exposed=Window]
@@ -584464,7 +583436,7 @@ interface HTMLTableColElement : HTMLElement {
 
     [HTMLConstructor] constructor();
 
-    [CEReactions] attribute unsigned long span;
+    [CEReactions, Reflect, ReflectDefault=1, ReflectRange=(1, 1000)] attribute unsigned long span;
 
     // Obsolete
     [CEReactions, Reflect] attribute DOMString align;
@@ -585043,9 +584015,6 @@ public:
     WebIDL::ExceptionOr<GC::Ref<HTMLTableRowElement>> insert_row(WebIDL::Long index);
     WebIDL::ExceptionOr<void> delete_row(WebIDL::Long index);
 
-    // https://www.w3.org/TR/html-aria/#el-table
-    virtual Optional<ARIA::Role> default_role() const override { return ARIA::Role::table; }
-
     unsigned border() const;
     [[nodiscard]] Optional<u32> cellpadding() const;
 
@@ -585303,7 +584272,6 @@ FILE: Libraries/LibWeb/HTML/HTMLTableRowElement.h
 
 #pragma once
 
-#include <LibWeb/ARIA/Roles.h>
 #include <LibWeb/HTML/HTMLElement.h>
 
 namespace Web::HTML {
@@ -585320,9 +584288,6 @@ public:
     int section_row_index() const;
     WebIDL::ExceptionOr<GC::Ref<HTMLTableCellElement>> insert_cell(i32 index);
     WebIDL::ExceptionOr<void> delete_cell(i32 index);
-
-    // https://www.w3.org/TR/html-aria/#el-tr
-    virtual Optional<ARIA::Role> default_role() const override { return ARIA::Role::row; }
 
 private:
     explicit HTMLTableRowElement(DOM::RustMadePrefix);
@@ -585508,7 +584473,6 @@ FILE: Libraries/LibWeb/HTML/HTMLTableSectionElement.h
 
 #pragma once
 
-#include <LibWeb/ARIA/Roles.h>
 #include <LibWeb/HTML/HTMLElement.h>
 #include <LibWebCommon/WebIDL/Types.h>
 
@@ -585523,11 +584487,6 @@ public:
     GC::Ref<DOM::HTMLCollection> rows() const;
     WebIDL::ExceptionOr<GC::Ref<HTMLTableRowElement>> insert_row(WebIDL::Long index);
     WebIDL::ExceptionOr<void> delete_row(WebIDL::Long index);
-
-    // https://www.w3.org/TR/html-aria/#el-tbody
-    // https://www.w3.org/TR/html-aria/#el-tfoot
-    // https://www.w3.org/TR/html-aria/#el-thead
-    virtual Optional<ARIA::Role> default_role() const override { return ARIA::Role::rowgroup; }
 
 private:
     explicit HTMLTableSectionElement(DOM::RustMadePrefix);
@@ -586404,7 +585363,6 @@ FILE: Libraries/LibWeb/HTML/HTMLTextAreaElement.h
 #include <AK/Utf16FlyString.h>
 #include <AK/Utf16View.h>
 #include <LibCore/Timer.h>
-#include <LibWeb/ARIA/Roles.h>
 #include <LibWeb/DOM/Text.h>
 #include <LibWeb/Export.h>
 #include <LibWeb/HTML/AutocompleteElement.h>
@@ -586470,9 +585428,6 @@ public:
     virtual void form_associated_element_attribute_changed(Utf16FlyString const& name, Optional<Utf16String> const& old_value, Optional<Utf16String> const& value, Optional<Utf16FlyString> const& namespace_) override;
 
     virtual void children_changed(ChildrenChangedMetadata const&) override;
-
-    // https://www.w3.org/TR/html-aria/#el-textarea
-    virtual Optional<ARIA::Role> default_role() const override { return ARIA::Role::textbox; }
 
     Utf16String default_value() const;
     void set_default_value(Utf16View);
@@ -586629,53 +585584,6 @@ interface HTMLTextAreaElement : HTMLElement {
     [ImplementedAs=set_range_text] undefined setRangeText(DOMString replacement, unsigned long start, unsigned long end, optional SelectionMode selectionMode = "preserve");
     undefined setSelectionRange(unsigned long start, unsigned long end, optional DOMString direction);
 };
-
-FILE: Libraries/LibWeb/HTML/HTMLTimeElement.cpp
-/*
- * Copyright (c) 2020, the SerenityOS developers.
- *
- * SPDX-License-Identifier: BSD-2-Clause
- */
-
-#include <LibWeb/HTML/HTMLTimeElement.h>
-
-namespace Web::HTML {
-
-HTMLTimeElement::HTMLTimeElement(DOM::VtableProbe probe)
-    : HTMLElement(probe)
-{
-}
-
-}
-
-FILE: Libraries/LibWeb/HTML/HTMLTimeElement.h
-/*
- * Copyright (c) 2020, the SerenityOS developers.
- *
- * SPDX-License-Identifier: BSD-2-Clause
- */
-
-#pragma once
-
-#include <LibWeb/ARIA/Roles.h>
-#include <LibWeb/HTML/HTMLElement.h>
-
-namespace Web::HTML {
-
-class HTMLTimeElement final : public HTMLElement {
-    WEB_WRAPPABLE(HTMLTimeElement, HTMLElement);
-    friend struct DOM::RustElementObjectHooks;
-
-public:
-    // https://www.w3.org/TR/html-aria/#el-time
-    virtual Optional<ARIA::Role> default_role() const override { return ARIA::Role::time; }
-
-private:
-    explicit HTMLTimeElement(DOM::VtableProbe);
-    virtual ~HTMLTimeElement() override = default;
-};
-
-}
 
 FILE: Libraries/LibWeb/HTML/HTMLTimeElement.idl
 // https://html.spec.whatwg.org/multipage/text-level-semantics.html#htmltimeelement
@@ -587261,38 +586169,6 @@ interface HTMLTrackElement : HTMLElement {
 
 };
 
-FILE: Libraries/LibWeb/HTML/HTMLUListElement.h
-/*
- * Copyright (c) 2020, the SerenityOS developers.
- *
- * SPDX-License-Identifier: BSD-2-Clause
- */
-
-#pragma once
-
-#include <LibWeb/ARIA/Roles.h>
-#include <LibWeb/HTML/HTMLElement.h>
-
-namespace Web::HTML {
-
-class HTMLUListElement final : public HTMLElement {
-    WEB_WRAPPABLE(HTMLUListElement, HTMLElement);
-    friend struct DOM::RustElementObjectHooks;
-
-public:
-    // https://www.w3.org/TR/html-aria/#el-ul
-    virtual Optional<ARIA::Role> default_role() const override { return ARIA::Role::list; }
-
-private:
-    explicit HTMLUListElement(DOM::VtableProbe probe)
-        : HTMLElement(probe)
-    {
-    }
-    virtual ~HTMLUListElement() override = default;
-};
-
-}
-
 FILE: Libraries/LibWeb/HTML/HTMLUListElement.idl
 // https://html.spec.whatwg.org/multipage/grouping-content.html#htmlulistelement
 [Exposed=Window]
@@ -587305,35 +586181,6 @@ interface HTMLUListElement : HTMLElement {
     [CEReactions, Reflect] attribute DOMString type;
 
 };
-
-FILE: Libraries/LibWeb/HTML/HTMLUnknownElement.h
-/*
- * Copyright (c) 2020, the SerenityOS developers.
- *
- * SPDX-License-Identifier: BSD-2-Clause
- */
-
-#pragma once
-
-#include <LibWeb/HTML/HTMLElement.h>
-
-namespace Web::HTML {
-
-// NB: libweb_rust defines, allocates and destroys every HTMLUnknownElement, see Rust/src/dom/element_objects.rs.
-class HTMLUnknownElement final : public HTMLElement {
-    WEB_WRAPPABLE(HTMLUnknownElement, HTMLElement);
-
-private:
-    friend struct DOM::RustElementObjectHooks;
-
-    explicit HTMLUnknownElement(DOM::VtableProbe probe)
-        : HTMLElement(probe)
-    {
-    }
-    virtual ~HTMLUnknownElement() override = default;
-};
-
-}
 
 FILE: Libraries/LibWeb/HTML/HTMLUnknownElement.idl
 // https://html.spec.whatwg.org/multipage/dom.html#htmlunknownelement
@@ -617854,3 +616701,575 @@ static Optional<Utf16FlyString> namespace_from_html_parser_ffi(RustFfiHtmlNamesp
         return Namespace::SVG;
     case RustFfiHtmlNamespace::Other:
         if (namespace_uri_len == 0)
+            return {};
+        return utf16_fly_string_from_ffi(namespace_uri_ptr, namespace_uri_len);
+    }
+    VERIFY_NOT_REACHED();
+}
+
+static Optional<Utf16FlyString> attribute_namespace_from_html_parser_ffi(RustFfiHtmlAttributeNamespace namespace_)
+{
+    switch (namespace_) {
+    case RustFfiHtmlAttributeNamespace::None:
+        return {};
+    case RustFfiHtmlAttributeNamespace::XLink:
+        return Namespace::XLink;
+    case RustFfiHtmlAttributeNamespace::Xml:
+        return Namespace::XML;
+    case RustFfiHtmlAttributeNamespace::Xmlns:
+        return Namespace::XMLNS;
+    case RustFfiHtmlAttributeNamespace::Other:
+        // Only fragment context attributes use this sentinel; parser-created attributes do not cross this path with
+        // arbitrary namespace URIs.
+        VERIFY_NOT_REACHED();
+    }
+    VERIFY_NOT_REACHED();
+}
+
+static RustFfiHtmlAttributeNamespace attribute_namespace_to_html_parser_ffi(Optional<Utf16FlyString> const& namespace_)
+{
+    if (namespace_ == Namespace::XLink)
+        return RustFfiHtmlAttributeNamespace::XLink;
+    if (namespace_ == Namespace::XML)
+        return RustFfiHtmlAttributeNamespace::Xml;
+    if (namespace_ == Namespace::XMLNS)
+        return RustFfiHtmlAttributeNamespace::Xmlns;
+    if (namespace_.has_value())
+        return RustFfiHtmlAttributeNamespace::Other;
+    return RustFfiHtmlAttributeNamespace::None;
+}
+
+static RustFfiHtmlNamespace namespace_to_html_parser_ffi(Optional<Utf16FlyString> const& namespace_)
+{
+    if (!namespace_.has_value())
+        return RustFfiHtmlNamespace::Other;
+    if (namespace_ == Namespace::HTML)
+        return RustFfiHtmlNamespace::Html;
+    if (namespace_ == Namespace::MathML)
+        return RustFfiHtmlNamespace::MathMl;
+    if (namespace_ == Namespace::SVG)
+        return RustFfiHtmlNamespace::Svg;
+    return RustFfiHtmlNamespace::Other;
+}
+
+static DOM::QuirksMode quirks_mode_from_html_parser_ffi(RustFfiHtmlQuirksMode mode)
+{
+    switch (mode) {
+    case RustFfiHtmlQuirksMode::No:
+        return DOM::QuirksMode::No;
+    case RustFfiHtmlQuirksMode::Limited:
+        return DOM::QuirksMode::Limited;
+    case RustFfiHtmlQuirksMode::Yes:
+        return DOM::QuirksMode::Yes;
+    }
+    VERIFY_NOT_REACHED();
+}
+
+static RustFfiHtmlQuirksMode quirks_mode_to_html_parser_ffi(DOM::QuirksMode mode)
+{
+    switch (mode) {
+    case DOM::QuirksMode::No:
+        return RustFfiHtmlQuirksMode::No;
+    case DOM::QuirksMode::Limited:
+        return RustFfiHtmlQuirksMode::Limited;
+    case DOM::QuirksMode::Yes:
+        return RustFfiHtmlQuirksMode::Yes;
+    }
+    VERIFY_NOT_REACHED();
+}
+
+static HTMLParser& parser_from_html_parser_ffi(void* parser)
+{
+    VERIFY(parser);
+    return *reinterpret_cast<HTMLParser*>(parser);
+}
+
+static DOM::Node& node_from_html_parser_ffi(size_t node)
+{
+    VERIFY(node);
+    return *reinterpret_cast<DOM::Node*>(node);
+}
+
+struct NodeAndOffset {
+    GC::Ref<DOM::Node> node;
+    size_t offset;
+
+    static constexpr auto append_child_offset = NumericLimits<decltype(offset)>::max();
+
+    bool should_append() const
+    {
+        return offset == append_child_offset;
+    }
+
+    DOM::Node* child_at_offset() const
+    {
+        if (should_append())
+            return nullptr;
+
+        VERIFY(offset <= node->child_count());
+        return node->child_at_index(offset);
+    }
+
+    DOM::Node* previous_child() const
+    {
+        if (should_append())
+            return node->last_child();
+        if (offset == 0)
+            return nullptr;
+        return node->child_at_index(offset - 1);
+    }
+};
+
+static void insert_node_for_parser(DOM::Node& parent, DOM::Node& node, DOM::Node* child)
+{
+    HTMLOrSVGScriptElement::ParserChildrenChangeScope script_children_change { parent };
+    if (!parent.is_tracked_by_style_engine()) {
+        parent.parser_insert_before(node, child);
+        return;
+    }
+    if (child) {
+        parent.insert_before(node, child, false);
+    } else {
+        MUST(parent.append_child(node));
+    }
+}
+
+static NodeAndOffset node_and_offset_from_html_parser_ffi(size_t node, size_t offset)
+{
+    auto& dom_node = node_from_html_parser_ffi(node);
+    VERIFY(offset == NodeAndOffset::append_child_offset || offset <= dom_node.child_count());
+    return { dom_node, offset };
+}
+
+extern "C" size_t ladybird_html_parser_document_node(void* parser)
+{
+    return reinterpret_cast<size_t>(&parser_from_html_parser_ffi(parser).document());
+}
+
+extern "C" size_t ladybird_html_parser_document_html_element(void* parser)
+{
+    auto* html_element = parser_from_html_parser_ffi(parser).document().document_element();
+    if (!html_element || !is<HTMLHtmlElement>(*html_element))
+        return 0;
+    return reinterpret_cast<size_t>(html_element);
+}
+
+extern "C" void ladybird_html_parser_set_document_quirks_mode(void* parser, RustFfiHtmlQuirksMode mode)
+{
+    auto& document = parser_from_html_parser_ffi(parser).document();
+    if (!document.parser_cannot_change_the_mode())
+        document.set_quirks_mode(quirks_mode_from_html_parser_ffi(mode));
+    CSS::prepare_non_author_stylesheets(document);
+}
+
+extern "C" bool ladybird_html_parser_document_is_iframe_srcdoc_document(void* parser)
+{
+    // NB: Only an iframe's srcdoc resource is loaded from about:srcdoc, so a document with that URL is the iframe
+    //     srcdoc document made from it.
+    // FIXME: The document stays an iframe srcdoc document for good, but document.open() gives it the URL of the
+    //        document that opened it, after which it is no longer recognized here.
+    return url_matches_about_srcdoc(parser_from_html_parser_ffi(parser).document().url());
+}
+
+extern "C" size_t ladybird_html_parser_create_document_type(void* parser, RustFfiHtmlUtf16View name, RustFfiHtmlUtf16View public_id, RustFfiHtmlUtf16View system_id)
+{
+    auto& html_parser = parser_from_html_parser_ffi(parser);
+    auto document_type = DOM::DocumentType::create(html_parser.document());
+    document_type->set_name(Utf16FlyString::from_utf16(utf16_view_from_ffi(name)));
+    document_type->set_public_id(utf16_view_from_ffi(public_id));
+    document_type->set_system_id(utf16_view_from_ffi(system_id));
+    return reinterpret_cast<size_t>(document_type.ptr());
+}
+
+extern "C" size_t ladybird_html_parser_create_comment(void* parser, RustFfiHtmlUtf16View data)
+{
+    auto& html_parser = parser_from_html_parser_ffi(parser);
+    auto comment = DOM::Comment::create(html_parser.document(), Utf16String::from_utf16(utf16_view_from_ffi(data)));
+    return reinterpret_cast<size_t>(comment.ptr());
+}
+
+// https://html.spec.whatwg.org/multipage/parsing.html#insert-a-character
+template<typename CharT>
+static void insert_text_for_rust_parser(size_t parent, size_t offset, ReadonlySpan<CharT> text, bool is_ascii)
+{
+    auto insertion_location = node_and_offset_from_html_parser_ffi(parent, offset);
+    auto& parent_node = *insertion_location.node;
+
+    // 3. If targetParent is a Document node, then return.
+    // NOTE: The DOM will not let Document nodes have Text node children, so they are dropped on the floor.
+    if (parent_node.is_document())
+        return;
+
+    auto data = text_node_data_from_span(text, is_ascii ? IsKnownToBeASCII::Yes : IsKnownToBeASCII::No);
+    if (auto* previous_text = as_if<DOM::Text>(insertion_location.previous_child())) {
+        HTMLOrSVGScriptElement::ParserChildrenChangeScope script_children_change { parent_node };
+        (void)previous_text->append_data(data);
+        return;
+    }
+
+    auto text_node = DOM::Text::create(parent_node.document(), data);
+    insert_node_for_parser(parent_node, *text_node, insertion_location.child_at_offset());
+}
+
+extern "C" void ladybird_html_parser_insert_text(size_t parent, size_t offset, RustFfiHtmlUtf16View text, bool is_ascii)
+{
+    if (text.latin1)
+        insert_text_for_rust_parser(parent, offset, ReadonlyBytes { text.latin1, text.length }, is_ascii);
+    else
+        insert_text_for_rust_parser(parent, offset, ReadonlySpan<char16_t> { reinterpret_cast<char16_t const*>(text.utf16), text.length }, is_ascii);
+}
+
+// https://html.spec.whatwg.org/multipage/parsing.html#parsing-main-inbody
+// NB: The steps for each attribute of an "html" or "body" start tag token in the "in body" insertion mode.
+extern "C" void ladybird_html_parser_add_missing_attribute(void* parser, size_t element, size_t local_name_raw, RustFfiHtmlUtf16View value_view)
+{
+    auto& dom_element = as<DOM::Element>(node_from_html_parser_ffi(element));
+    auto local_name = Utf16FlyString::from_raw(local_name_raw);
+    auto value = Utf16String::from_utf16(utf16_view_from_ffi(value_view));
+
+    // 1. If the parser's parser sanitizer configuration is not null and the result of checking if a sanitizer config
+    //    allows an attribute given attribute's name, null, attribute's value, element's local name, element's
+    //    namespace, and the parser's parser sanitizer configuration is false, then continue.
+    if (auto const* sanitizer_config = parser_from_html_parser_ffi(parser).sanitizer_configuration();
+        sanitizer_config && !sanitizer_config_allows_attribute(local_name, {}, value.utf16_view(), dom_element.local_name(), dom_element.namespace_uri(), *sanitizer_config)) {
+        return;
+    }
+
+    // 2. If element does not have an attribute whose name is attribute's name, then add attribute's name and its
+    //    corresponding value to element.
+    if (dom_element.has_attribute(local_name))
+        return;
+    dom_element.append_attribute(DOM::QualifiedName { move(local_name), {}, {} }, move(value));
+}
+
+// https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#get-the-sanitizer-action-for-an-element-name
+// NB: Returns the sanitizer action for element's local name and namespace, given the parser's parser sanitizer
+//     configuration, which must not be null.
+extern "C" u8 ladybird_html_parser_sanitizer_action(void* parser, size_t element)
+{
+    auto const* sanitizer_config = parser_from_html_parser_ffi(parser).sanitizer_configuration();
+    VERIFY(sanitizer_config);
+    auto& dom_element = as<DOM::Element>(node_from_html_parser_ffi(element));
+    return to_underlying(sanitizer_action_for_element_name(dom_element.local_name(), dom_element.namespace_uri(), *sanitizer_config));
+}
+
+extern "C" size_t ladybird_html_parser_child_at_index(size_t parent, size_t index)
+{
+    auto& parent_node = node_from_html_parser_ffi(parent);
+    if (index >= parent_node.child_count())
+        return 0;
+    return reinterpret_cast<size_t>(parent_node.child_at_index(index));
+}
+
+// NB: Returns the shadowroot* attribute states of a template element, encoded as bit flags for the Rust tree builder.
+extern "C" u32 ladybird_html_parser_declarative_shadow_root_attributes(size_t element)
+{
+    auto& template_element = as<HTMLTemplateElement>(node_from_html_parser_ffi(element));
+    u32 result = 0;
+    auto mode = template_element.get_attribute(HTML::AttributeNames::shadowrootmode);
+    if (mode.has_value()) {
+        if (mode->equals_ignoring_ascii_case("open"sv))
+            result |= 1;
+        else if (mode->equals_ignoring_ascii_case("closed"sv))
+            result |= 2;
+    }
+    if (template_element.has_attribute(HTML::AttributeNames::shadowrootdelegatesfocus))
+        result |= 1 << 2;
+    if (template_element.has_attribute(HTML::AttributeNames::shadowrootserializable))
+        result |= 1 << 3;
+    if (auto slot_assignment = template_element.get_attribute(HTML::AttributeNames::shadowrootslotassignment); slot_assignment.has_value() && slot_assignment->equals_ignoring_ascii_case("manual"sv))
+        result |= 1 << 4;
+    if (template_element.has_attribute(HTML::AttributeNames::shadowrootclonable))
+        result |= 1 << 5;
+    if (template_element.has_attribute(HTML::AttributeNames::shadowrootcustomelementregistry))
+        result |= 1 << 6;
+    return result;
+}
+
+extern "C" void ladybird_html_parser_remove_node(size_t node)
+{
+    node_from_html_parser_ffi(node).remove(true);
+}
+
+extern "C" void ladybird_html_parser_handle_element_popped(size_t element)
+{
+    // https://html.spec.whatwg.org/multipage/semantics.html#update-a-style-block
+    // When a style element is popped off the stack of open elements of an HTML parser or XML parser,
+    // the user agent must run the update a style block algorithm.
+    if (auto* style_element = as_if<DOM::StyleElementBase>(node_from_html_parser_ffi(element)))
+        style_element->did_pop_off_parser_stack_of_open_elements();
+
+    // https://html.spec.whatwg.org/multipage/form-elements.html#the-option-element
+    // When an option element is popped off the stack of open elements of an HTML parser or XML parser,
+    // the user agent must run maybe clone an option into selectedcontent given the option element.
+    // AD-HOC: The Rust tree builder flushes buffered text before invoking this hook, so the option's content is
+    // up-to-date before cloning.
+    if (auto* option_element = as_if<HTML::HTMLOptionElement>(node_from_html_parser_ffi(element)))
+        MUST(option_element->maybe_clone_into_selectedcontent());
+}
+
+extern "C" void ladybird_html_parser_set_script_source_line(void* parser, size_t element, size_t source_line_number)
+{
+    parser_from_html_parser_ffi(parser).set_script_source_line_from_rust_parser(as<DOM::Element>(node_from_html_parser_ffi(element)), source_line_number);
+}
+
+extern "C" void ladybird_html_parser_mark_script_already_started(void* parser, size_t element)
+{
+    if (auto* script = as_if<HTMLScriptElement>(node_from_html_parser_ffi(element)))
+        parser_from_html_parser_ffi(parser).mark_script_already_started_from_rust_parser(*script);
+}
+
+extern "C" void ladybird_html_parser_process_meta_element(void* parser, size_t element)
+{
+    parser_from_html_parser_ffi(parser).process_meta_element_from_rust_parser(as<HTMLMetaElement>(node_from_html_parser_ffi(element)));
+}
+
+extern "C" size_t ladybird_html_parser_parent_node(size_t node)
+{
+    auto* parent = node_from_html_parser_ffi(node).parent();
+    return reinterpret_cast<size_t>(parent);
+}
+
+// https://html.spec.whatwg.org/multipage/parsing.html#insert-an-element-at-the-adjusted-insertion-location
+// NB: The conditions of step 2.
+extern "C" bool ladybird_html_parser_element_cannot_be_inserted(size_t target_parent, size_t element)
+{
+    auto& target_parent_node = node_from_html_parser_ffi(target_parent);
+    auto& element_node = node_from_html_parser_ffi(element);
+
+    // - element's parent is non-null;
+    if (element_node.parent())
+        return true;
+
+    // - element is a host-including inclusive ancestor of targetParent; or
+    if (element_node.is_host_including_inclusive_ancestor_of(target_parent_node))
+        return true;
+
+    // - targetParent is a Document node that already has an element child,
+    if (is<DOM::Document>(target_parent_node) && target_parent_node.has_child_of_type<DOM::Element>())
+        return true;
+
+    return false;
+}
+
+extern "C" size_t ladybird_html_parser_node_index(size_t node)
+{
+    return node_from_html_parser_ffi(node).index();
+}
+
+extern "C" size_t ladybird_html_parser_create_element(void* parser, size_t intended_parent, RustFfiHtmlNamespace namespace_, u16 const* namespace_uri_ptr, size_t namespace_uri_len, size_t local_name_raw, RustFfiHtmlParserAttribute const* attributes, size_t attribute_count, bool had_duplicate_attribute, size_t form_element, bool has_template_element_on_stack)
+{
+    auto& html_parser = parser_from_html_parser_ffi(parser);
+    auto local_name = Utf16FlyString::from_raw(local_name_raw);
+    auto& intended_parent_node = node_from_html_parser_ffi(intended_parent);
+    GC::Ptr<HTMLFormElement> form_element_ptr;
+    if (form_element)
+        form_element_ptr = as<HTMLFormElement>(node_from_html_parser_ffi(form_element));
+    auto element = html_parser.create_element_for_rust_parser(local_name, { attributes, attribute_count }, namespace_from_html_parser_ffi(namespace_, namespace_uri_ptr, namespace_uri_len), intended_parent_node, had_duplicate_attribute, form_element_ptr, has_template_element_on_stack);
+
+    return reinterpret_cast<size_t>(element.ptr());
+}
+
+extern "C" void ladybird_html_parser_append_child(size_t parent, size_t child)
+{
+    insert_node_for_parser(node_from_html_parser_ffi(parent), node_from_html_parser_ffi(child), nullptr);
+}
+
+extern "C" void ladybird_html_parser_insert_node(size_t parent, size_t offset, size_t child, bool queue_custom_element_reactions)
+{
+    auto insertion_location = node_and_offset_from_html_parser_ffi(parent, offset);
+    auto& parent_node = *insertion_location.node;
+    auto& child_node = node_from_html_parser_ffi(child);
+    auto* child_element = as_if<DOM::Element>(child_node);
+    if (queue_custom_element_reactions && child_element)
+        relevant_similar_origin_window_agent(*child_element).custom_element_reactions_stack.element_queue_stack.append({});
+
+    insert_node_for_parser(parent_node, child_node, insertion_location.child_at_offset());
+
+    if (queue_custom_element_reactions && child_element) {
+        auto queue = relevant_similar_origin_window_agent(*child_element).custom_element_reactions_stack.element_queue_stack.take_last();
+        invoke_custom_element_reactions(queue);
+    }
+}
+
+// https://html.spec.whatwg.org/multipage/parsing.html#adoptionAgency
+// NB: Steps 20 and 21 of the outer loop, given the (target, refNode) pair computed by step 18.
+//     This callback implements the unsanitized case, in which lastNode is non-null.
+extern "C" void ladybird_html_parser_reinsert_last_node(size_t parent, size_t offset, size_t last_node)
+{
+    auto insertion_location = node_and_offset_from_html_parser_ffi(parent, offset);
+    auto& target = *insertion_location.node;
+    GC::Ptr<DOM::Node> ref_node = insertion_location.child_at_offset();
+    auto& last_node_to_insert = node_from_html_parser_ffi(last_node);
+
+    // 20. If lastNode is non-null and lastNode's parent is non-null, then remove lastNode.
+    if (last_node_to_insert.parent())
+        last_node_to_insert.remove();
+
+    // 21. If all of the following are true:
+    //     - lastNode is non-null;
+    //     - lastNode's parent is null;
+    //     - lastNode is not a host-including inclusive ancestor of target;
+    //     - target is not a Document node, or it does not have an element child; and
+    //     - refNode is null or its parent is target,
+    if (!last_node_to_insert.parent()
+        && !last_node_to_insert.is_host_including_inclusive_ancestor_of(target)
+        && (!is<DOM::Document>(target) || !target.first_child_of_type<DOM::Element>())
+        && (!ref_node || ref_node->parent() == &target)) {
+        // then:
+        // 1. Assert: ensure pre-insert validity given lastNode, target, refNode, and « » does not throw.
+        ASSERT(!target.ensure_pre_insertion_validity(last_node_to_insert, ref_node).is_error());
+
+        // 2. Insert lastNode into target before refNode.
+        insert_node_for_parser(target, last_node_to_insert, ref_node.ptr());
+    }
+}
+
+extern "C" void ladybird_html_parser_move_all_children(size_t from, size_t to)
+{
+    auto& from_node = node_from_html_parser_ffi(from);
+    auto& to_node = node_from_html_parser_ffi(to);
+    for (auto& child : from_node.children_as_vector())
+        MUST(to_node.append_child(from_node.remove_child(*child).release_value()));
+}
+
+extern "C" size_t ladybird_html_parser_template_content(size_t element)
+{
+    auto& template_element = as<HTMLTemplateElement>(node_from_html_parser_ffi(element));
+    return reinterpret_cast<size_t>(template_element.content().ptr());
+}
+
+extern "C" size_t ladybird_html_parser_attach_declarative_shadow_root(size_t host, RustFfiHtmlShadowRootMode mode, RustFfiHtmlSlotAssignmentMode slot_assignment, bool clonable, bool serializable, bool delegates_focus, bool keep_custom_element_registry_null)
+{
+    auto& host_element = as<DOM::Element>(node_from_html_parser_ffi(host));
+    if (host_element.is_shadow_host())
+        return 0;
+
+    GC::Ptr<CustomElementRegistry> registry;
+    if (!keep_custom_element_registry_null)
+        registry = host_element.document().custom_element_registry();
+
+    auto result = host_element.attach_a_shadow_root(
+        mode == RustFfiHtmlShadowRootMode::Open ? Web::DOM::ShadowRootMode::Open : Web::DOM::ShadowRootMode::Closed,
+        clonable,
+        serializable,
+        delegates_focus,
+        slot_assignment == RustFfiHtmlSlotAssignmentMode::Manual ? Web::DOM::SlotAssignmentMode::Manual : Web::DOM::SlotAssignmentMode::Named,
+        registry);
+    if (result.is_error())
+        return 0;
+
+    auto shadow_root = host_element.shadow_root();
+    VERIFY(shadow_root);
+    shadow_root->set_declarative(true);
+    shadow_root->set_available_to_element_internals(true);
+    if (keep_custom_element_registry_null)
+        shadow_root->set_keep_custom_element_registry_null(true);
+    return reinterpret_cast<size_t>(shadow_root.ptr());
+}
+
+extern "C" void ladybird_html_parser_set_template_content(size_t element, size_t content)
+{
+    as<HTMLTemplateElement>(node_from_html_parser_ffi(element)).set_template_contents(as<DOM::DocumentFragment>(node_from_html_parser_ffi(content)));
+}
+
+extern "C" bool ladybird_html_parser_is_shadow_host(size_t node)
+{
+    auto* element = as_if<DOM::Element>(&node_from_html_parser_ffi(node));
+    return element && element->is_shadow_host();
+}
+
+// https://w3c.github.io/trusted-types/dist/spec/#setting-slot-values-from-parser
+extern "C" void ladybird_html_parser_set_script_text_from_parser(size_t element)
+{
+    // Set script's script text value to its child text content.
+    as<HTMLScriptElement>(node_from_html_parser_ffi(element)).set_script_text_from_parser();
+}
+
+}
+
+FILE: Libraries/LibWeb/HTML/Parser/HTMLParser.h
+/*
+ * Copyright (c) 2020-2022, Andreas Kling <andreas@ladybird.org>
+ *
+ * SPDX-License-Identifier: BSD-2-Clause
+ */
+
+#pragma once
+
+#include <AK/Utf16String.h>
+#include <AK/Utf16View.h>
+#include <LibGC/Function.h>
+#include <LibGfx/Color.h>
+#include <LibJS/Heap/Cell.h>
+#include <LibURL/Forward.h>
+#include <LibWeb/CSS/Parser/Parser.h>
+#include <LibWeb/DOM/DocumentFragment.h>
+#include <LibWeb/DOM/FragmentSerializationMode.h>
+#include <LibWeb/Export.h>
+#include <LibWeb/Forward.h>
+#include <LibWeb/HTML/Parser/HTMLEncodingDetection.h>
+#include <LibWeb/HTML/Parser/HTMLTokenizer.h>
+#include <LibWeb/HTML/Parser/ParserScriptingMode.h>
+#include <LibWeb/HTML/SanitizerConfiguration.h>
+#include <LibWeb/Platform/Timer.h>
+#include <LibWebCommon/MimeSniff/MimeType.h>
+
+struct RustFfiHtmlParserHandle;
+struct RustFfiHtmlParserAttribute;
+
+namespace Web::HTML {
+
+class IncrementalDocumentParser;
+
+class WEB_API HTMLParser final : public JS::Cell {
+    GC_CELL(HTMLParser, JS::Cell);
+    GC_DECLARE_ALLOCATOR(HTMLParser);
+
+public:
+    virtual ~HTMLParser() override;
+
+    static GC::Ref<HTMLParser> create_for_scripting(DOM::Document&);
+    static GC::Ref<HTMLParser> create_with_open_input_stream(DOM::Document&, EncodingConfidence = EncodingConfidence::Irrelevant);
+    static GC::Ref<HTMLParser> create_with_uncertain_encoding(DOM::Document&, ReadonlyBytes input, Optional<MimeSniff::MimeType> maybe_mime_type = {});
+    static GC::Ref<HTMLParser> create_from_byte_string(DOM::Document&, StringView input, ParserScriptingMode, StringView encoding);
+    static GC::Ref<HTMLParser> create_for_decoded_string(DOM::Document&, Utf16View input, ParserScriptingMode, Utf16View encoding);
+
+    void run(HTMLTokenizer::StopAtInsertionPoint = HTMLTokenizer::StopAtInsertionPoint::No);
+    void run(URL::URL const&, HTMLTokenizer::StopAtInsertionPoint = HTMLTokenizer::StopAtInsertionPoint::No);
+    void run_until_completion(HTMLTokenizer::StopAtInsertionPoint = HTMLTokenizer::StopAtInsertionPoint::No);
+    void pop_all_open_elements();
+
+    struct ParserlessCompletionToken {
+        u64 parser_generation;
+    };
+    static ParserlessCompletionToken parserless_completion_token(DOM::Document const&);
+    static void the_end(GC::Ref<DOM::Document>, ParserlessCompletionToken);
+    static void the_end(GC::Ref<DOM::Document>, GC::Ptr<HTMLParser>);
+
+    DOM::Document& document();
+    enum class AllowDeclarativeShadowRoots {
+        No,
+        Yes,
+    };
+
+    static WebIDL::ExceptionOr<GC::Ref<DOM::DocumentFragment>> parse_html_fragment(Variant<GC::Ref<DOM::Element>, GC::Ref<DOM::DocumentFragment>> target, Utf16View markup,
+        AllowDeclarativeShadowRoots = AllowDeclarativeShadowRoots::No, ParserScriptingMode = ParserScriptingMode::Inert, FragmentFastPath = FragmentFastPath::Allow, SanitizerConfiguration const* = nullptr);
+
+    // Parses a restricted subset of in-body markup in context. On success, appends the parsed top-level nodes to
+    // top_level_nodes. Their subtrees are linked without running the insertion steps, which inserting each top-level
+    // node into a parent runs for the whole subtree.
+    static bool try_parse_html_fragment_fast_into_detached_nodes(DOM::Element& context, Utf16View, GC::RootVector<GC::Ref<DOM::Node>>& top_level_nodes);
+
+    // Parses a document from markup whose content is in the same subset of in-body markup without a parser, then runs
+    // "the end". Returns false without changing anything when the markup is not in that subset.
+    static bool try_parse_document_fast(DOM::Document&, Utf16View);
+
+    enum class SerializableShadowRoots {
+        No,
+        Yes,
+    };
+    static Utf16String serialize_html_fragment(DOM::Node const&, SerializableShadowRoots, ReadonlySpan<GC::Ref<DOM::ShadowRoot>>, DOM::FragmentSerializationMode = DOM::FragmentSerializationMode::Inner);
+
+    HTMLTokenizer& tokenizer() { return m_tokenizer; }
+    bool streaming_body_is_exhausted() const { return m_streaming_body_is_exhausted; }
