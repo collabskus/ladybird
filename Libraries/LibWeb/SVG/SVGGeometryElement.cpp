@@ -8,7 +8,6 @@
 #include <LibGC/Heap.h>
 #include <LibWeb/Bindings/DOMPointReadOnly.h>
 #include <LibWeb/CSS/CSSStyleProperties.h>
-#include <LibWeb/CSS/ElementBoxKind.h>
 #include <LibWeb/CSS/RustDeclarationBlock.h>
 #include <LibWeb/CSS/StyleComputer.h>
 #include <LibWeb/CSS/StyleEngineInput.h>
@@ -35,11 +34,6 @@ void SVGGeometryElement::visit_edges(Cell::Visitor& visitor)
     visitor.visit(m_path_length);
 }
 
-CSS::ElementBoxKind SVGGeometryElement::box_kind() const
-{
-    return CSS::ElementBoxKind::SvgGeometry;
-}
-
 // The style of an element outside the document, where no rule reaches it: the style engine cascades its own
 // presentation attributes and inline style over the initial values, or none where the engine computes none.
 static CSS::InstalledStyle declared_only_style(Layout::BegunRead const& read, CSS::StyleComputer& style_computer, DOM::Document const& document, SVGGeometryElement& element)
@@ -50,8 +44,8 @@ static CSS::InstalledStyle declared_only_style(Layout::BegunRead const& read, CS
     for (auto const& hint : hints) {
         declarations.unchecked_append({
             .property_id = to_underlying(hint.property_id),
-            .important = hint.important == CSS::Important::Yes,
-            .value = hint.value->rust_style_value_data(),
+            .important = false,
+            .value = hint.value.data(),
             .name = {},
         });
     }

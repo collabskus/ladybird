@@ -18,6 +18,7 @@
 #include <LibCore/Process.h>
 #include <LibCore/ResourceImplementationFile.h>
 #include <LibCore/StatsLog.h>
+#include <LibCore/System.h>
 #include <LibGfx/Font/Font.h>
 #include <LibGfx/GpuDeviceIdentity.h>
 #include <LibIPC/SingleServer.h>
@@ -26,6 +27,10 @@
 
 ErrorOr<int> ladybird_main(Main::Arguments arguments)
 {
+#if !defined(AK_OS_WINDOWS)
+    MUST(Core::System::signal(SIGPIPE, SIG_IGN));
+#endif
+
     AK::set_rich_debug_enabled(true);
 
     StringView mach_server_name;
@@ -109,6 +114,9 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
         TRY(Compositor::restrict_filesystem(resource_root));
 #endif
 
+    // Test results must not depend on which of Skia's raster pipelines the CPU that runs them gets.
+    if (!enable_test_mode)
+        Gfx::SkiaBackendContext::initialize_cpu_raster_for_this_cpu();
     if (features.is_enabled(PlatformFeatures::Feature::GpuPainting))
         Gfx::SkiaBackendContext::initialize_gpu_backend(preferred_gpu_device);
     auto skia_backend_context = Gfx::SkiaBackendContext::the_main_thread_context();

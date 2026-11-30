@@ -16,6 +16,7 @@
 #include <LibCore/EventLoop.h>
 #include <LibCore/Platform/ThreadQoS.h>
 #include <LibCore/ThreadEventQueue.h>
+#include <LibFetch/Fetch/Engine/WholeBodyTransport.h>
 #include <LibGC/CellAllocator.h>
 #include <LibGC/DeferGC.h>
 #include <LibGC/Heap.h>
@@ -45,12 +46,9 @@
 #include <LibWeb/Bindings/Wrappable.h>
 #include <LibWeb/Bindings/WrapperWorld.h>
 #include <LibWeb/ContentSecurityPolicy/BlockingAlgorithms.h>
-#include <LibWeb/ContentSecurityPolicy/Directives/KeywordSources.h>
-#include <LibWeb/ContentSecurityPolicy/Directives/Names.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/DOM/Element.h>
 #include <LibWeb/DOM/RootedNodeList.h>
-#include <LibWeb/Fetch/Engine/WholeBodyTransport.h>
 #include <LibWeb/Fetch/Fetching/BodyStreamPullSource.h>
 #include <LibWeb/Fetch/Fetching/Fetching.h>
 #include <LibWeb/FileAPI/BlobURLStore.h>
@@ -86,6 +84,8 @@
 #include <LibWeb/WebAssembly/WebAssembly.h>
 #include <LibWeb/WebIDL/AbstractOperations.h>
 #include <LibWeb/WebIDL/ExceptionOrUtils.h>
+#include <LibWebCommon/ContentSecurityPolicy/Directives/KeywordSources.h>
+#include <LibWebCommon/ContentSecurityPolicy/Directives/Names.h>
 #include <LibWebCommon/Page/QueuedInputEvent.h>
 
 namespace Web::Bindings {

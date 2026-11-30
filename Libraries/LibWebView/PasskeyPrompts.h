@@ -24,6 +24,9 @@ enum class PasskeyChoiceKind : u8 {
     // How to go on after the platform did not verify the user: again, or with a security key.
     OtherWaysToSignIn,
     OtherWaysToCreate,
+    // How to go on after the platform did not give the passkeys that it has, such as those of a keyring that stayed
+    // locked: again, or with a security key when there is that option.
+    PasskeysNotRead,
 };
 
 // What the user touches a security key for.
@@ -32,12 +35,22 @@ enum class SecurityKeyPromptKind : u8 {
     CreatePasskey,
 };
 
-// Why the user is asked for the PIN of a security key.
-enum class SecurityKeyPinPromptReason : u8 {
-    Required,
+// Which PIN the user is asked for, and why.
+enum class PinPromptReason : u8 {
+    // The PIN of a security key.
+    SecurityKeyRequired,
     // The key did not take the PIN that the user gave before.
-    Wrong,
+    SecurityKeyWrong,
+    // A new PIN for the passkeys that the browser keeps, on a platform that cannot verify the user by itself.
+    NewBrowserPin,
+    // The PIN of the passkeys that the browser keeps.
+    BrowserPinRequired,
+    // That was not the PIN that the user gave before.
+    BrowserPinWrong,
 };
+
+// The fewest code points that a PIN of the passkeys that the browser keeps has.
+constexpr inline size_t shortest_browser_pin = 6;
 
 // What the user is told when a ceremony cannot go on.
 enum class PasskeyMessage : u8 {

@@ -2395,8 +2395,9 @@ static AuthenticatorManager::UserInterface web_authentication_user_interface(Web
         }
         // NB: Without a user interface to ask with, the first option is used: the newest credential, or the
         //     built-in authenticator. With conditional mediation the user did not ask to sign in, so none is used.
+        //     When the passkeys were not read, the first option is to try again, which no user asked for here.
         if (!view->on_request_passkey_choice) {
-            on_choice(options.is_empty() || is_conditional_mediation == IsConditionalMediation::Yes ? Optional<u32> {} : Optional<u32> { 0 });
+            on_choice(options.is_empty() || is_conditional_mediation == IsConditionalMediation::Yes || kind == PasskeyChoiceKind::PasskeysNotRead ? Optional<u32> {} : Optional<u32> { 0 });
             return;
         }
         view->on_request_passkey_choice(kind, rp_id, options, move(on_choice));
@@ -2409,13 +2410,13 @@ static AuthenticatorManager::UserInterface web_authentication_user_interface(Web
         user_interface.dismiss_passkey_prompt = [page = NonnullRefPtr { this_page }, cancellation] {
             dismiss_passkey_prompt(*page, *cancellation);
         };
-        user_interface.request_security_key_pin = [page = NonnullRefPtr { this_page }, cancellation](SecurityKeyPinPromptReason reason, String const& rp_id, Function<void(Optional<String>)> on_pin) {
+        user_interface.request_pin = [page = NonnullRefPtr { this_page }, cancellation](PinPromptReason reason, String const& rp_id, Function<void(Optional<String>)> on_pin) {
             auto* view = view_to_ask_user_in(*page, *cancellation);
-            if (!view || !view->on_request_security_key_pin) {
+            if (!view || !view->on_request_pin) {
                 on_pin({});
                 return;
             }
-            view->on_request_security_key_pin(reason, rp_id, move(on_pin));
+            view->on_request_pin(reason, rp_id, move(on_pin));
         };
         user_interface.show_message = [page = NonnullRefPtr { this_page }, cancellation](PasskeyMessage message, String const& rp_id) {
             if (auto* view = view_to_ask_user_in(*page, *cancellation); view && view->on_show_passkey_message)

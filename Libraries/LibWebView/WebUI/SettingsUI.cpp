@@ -745,9 +745,27 @@ void SettingsUI::set_global_privacy_control(JsonValue const& global_privacy_cont
 
 void SettingsUI::load_passkeys()
 {
+    // NB: The user opened the settings to see the passkeys, so the platform can ask them to open what keeps them.
+    AuthenticatorManager::the().open_platform_passkeys([weak_this = make_weak_ptr<SettingsUI>()] {
+        if (auto self = weak_this.strong_ref())
+            self->send_passkeys();
+    });
+}
+
+void SettingsUI::platform_passkeys_did_change(Badge<AuthenticatorManager>)
+{
+    if (m_shows_passkeys)
+        send_passkeys();
+}
+
+void SettingsUI::send_passkeys()
+{
     auto& manager = AuthenticatorManager::the();
     JsonArray passkeys;
+    // NB: A first read of the passkeys tells the pages that show them that they changed. This page gets them below.
+    m_shows_passkeys = false;
     auto stored_passkeys = manager.platform_passkeys();
+    m_shows_passkeys = true;
     for (auto const& passkey : stored_passkeys.has_value() ? stored_passkeys->span() : ReadonlySpan<AuthenticatorManager::StoredPasskey> {}) {
         JsonObject entry;
         entry.set("id"sv, passkey.id);
@@ -771,9 +789,18 @@ void SettingsUI::remove_passkey(JsonValue const& id)
 {
     if (!id.is_string())
         return;
-    if (!AuthenticatorManager::the().remove_platform_passkey(id.as_string()))
-        async_send_message("passkeyRemovalFailed"sv, JsonValue {});
-    load_passkeys();
+    // NB: The user asked to remove the passkey, so the platform can ask them to open what keeps it. The platform
+    //     removes nothing while that is not open.
+    AuthenticatorManager::the().open_platform_passkeys([weak_this = make_weak_ptr<SettingsUI>(), id = id.as_string()] {
+        auto self = weak_this.strong_ref();
+        if (!self)
+            return;
+        // NB: A removal that passes sends the passkeys to each page that shows them, and this is one.
+        if (!AuthenticatorManager::the().remove_platform_passkey(id)) {
+            self->async_send_message("passkeyRemovalFailed"sv, JsonValue {});
+            self->send_passkeys();
+        }
+    });
 }
 
 void SettingsUI::crash_reports_changed()

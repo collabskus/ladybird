@@ -75,8 +75,9 @@ public:
         Function<void(SecurityKeyPromptKind, String const& rp_id, Function<void()> on_cancel)> show_security_key_prompt;
         // Takes away what the user is being shown or asked for the ceremony. A message stays.
         Function<void()> dismiss_passkey_prompt;
-        // Asks the user for the PIN of the security key, and gives it, or nothing when the user gives none.
-        Function<void(SecurityKeyPinPromptReason, String const& rp_id, Function<void(Optional<String>)> on_pin)> request_security_key_pin;
+        // Asks the user for the PIN that the reason names, of a security key or of the passkeys that the browser
+        // keeps, and gives it, or nothing when the user gives none.
+        Function<void(PinPromptReason, String const& rp_id, Function<void(Optional<String>)> on_pin)> request_pin;
         Function<void(PasskeyMessage, String const& rp_id)> show_message;
     };
 
@@ -98,9 +99,14 @@ public:
     };
     // Whether this platform has a built-in authenticator that keeps passkeys.
     bool has_platform_passkeys();
+    // Lets the platform open what keeps the passkeys, which can ask the user, before the passkeys are read. The
+    // answer can come before the call returns.
+    void open_platform_passkeys(Function<void()> on_done);
     Optional<Vector<StoredPasskey>> platform_passkeys();
     // Whether the passkey is gone, from the platform too.
     bool remove_platform_passkey(StringView id);
+    // Tells each settings page that shows the passkeys of the platform that they changed.
+    static void platform_passkeys_did_change();
 
     // Stops what the view waits for from a security key. The ceremony then fails.
     void cancel_security_key_ceremony(u64 view_id);
@@ -108,7 +114,8 @@ public:
     bool is_ceremony_with_user(u64 view_id, CeremonyCancellation const&) const;
 
     // https://w3c.github.io/webauthn/#dom-publickeycredential-isuserverifyingplatformauthenticatoravailable
-    bool is_user_verifying_platform_authenticator_available(u64 view_id);
+    // NB: The view says whether it can ask the user for a PIN, which a platform that verifies with one needs.
+    bool is_user_verifying_platform_authenticator_available(u64 view_id, bool can_ask_for_pin);
 
     // Runs a command of the WebAuthn WebDriver extension, https://w3c.github.io/webauthn/#sctn-automation, on the
     // virtual authenticators of the owner: a view whose tests made them, or nothing for those of a WebDriver session.
@@ -144,10 +151,15 @@ private:
     ErrorOr<JsonValue, String> remove_credential(Authenticator&, JsonObject const& parameters);
     ErrorOr<JsonValue, String> set_user_verified(Authenticator&, JsonObject const& parameters);
 
+    // The parts of the ceremonies that come after the platform opened what keeps the credentials.
+    void make_credential_with_user(Caller, Web::WebAuthentication::MakeCredentialRequest, UserInterface, Function<void(Web::WebAuthentication::MakeCredentialResult)> on_complete);
+    void get_assertion_with_user(Caller, Web::WebAuthentication::GetAssertionRequest, UserInterface, Function<void(Web::WebAuthentication::GetAssertionResult)> on_complete);
     // NB: With a user interface, the user can turn to a security key when the platform does not verify them.
     Web::WebAuthentication::MakeCredentialResult make_credential_with_platform_authenticator(Caller const&, Web::WebAuthentication::MakeCredentialRequest const&);
     void make_credential_with_security_key(Caller, Web::WebAuthentication::MakeCredentialRequest, UserInterface, Function<void(Web::WebAuthentication::MakeCredentialResult)> on_complete);
     void get_assertion_with_security_key(Caller, Web::WebAuthentication::GetAssertionRequest, UserInterface, Function<void(Web::WebAuthentication::GetAssertionResult)> on_complete);
+    // Asks the user how to go on when the platform has passkeys and did not give them.
+    void ask_about_passkeys_not_read(Caller, Web::WebAuthentication::GetAssertionRequest, UserInterface, Function<void(Web::WebAuthentication::GetAssertionResult)> on_complete);
 
     // A ceremony that waits for the user to touch a security key. A view has one at most.
     struct SecurityKeyCeremony {
