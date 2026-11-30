@@ -93222,7 +93222,7 @@ macro_rules! optional_node_index {
 optional_node_index!(ClipNodeIndex);
 optional_node_index!(EffectNodeIndex);
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Encode, Decode)]
 #[repr(C)]
 pub struct ContextRef {
     pub spatial: SpatialNodeIndex,
@@ -107311,6 +107311,7 @@ pub mod ids;
 pub mod layers;
 pub mod nested_records;
 pub mod placement;
+pub mod raster_inside_context;
 pub mod reach;
 pub mod record_fields;
 pub mod replay;
@@ -108271,7 +108272,7 @@ pub(crate) fn chain_bounds_of_clip(clip: ClipNodeIndex, bounds_by_clip: &[Option
     }
 }
 
-pub(crate) fn antialiased_reach_in_device_pixels(bounds: Option<FloatRect>) -> Reach<IntRect> {
+fn reach_within_extent_limit(bounds: Option<FloatRect>) -> Reach<FloatRect> {
     let Some(bounds) = bounds.filter(|bounds| is_finite_rect(*bounds)) else {
         return Reach::Anywhere;
     };
@@ -108279,8 +108280,22 @@ pub(crate) fn antialiased_reach_in_device_pixels(bounds: Option<FloatRect>) -> R
     if bounds.is_empty() {
         return Reach::Nothing;
     }
+    Reach::Within(bounds)
+}
+
+fn antialiased_reach_of(reach: Reach<FloatRect>) -> Reach<IntRect> {
     let margin = ANTIALIASING_MARGIN_IN_DEVICE_PIXELS;
-    Reach::Within(enclosing_int_rect(bounds).inflated_edges(margin, margin, margin, margin))
+    match reach {
+        Reach::Nothing => Reach::Nothing,
+        Reach::Within(bounds) => {
+            Reach::Within(enclosing_int_rect(bounds).inflated_edges(margin, margin, margin, margin))
+        }
+        Reach::Anywhere => Reach::Anywhere,
+    }
+}
+
+pub(crate) fn antialiased_reach_in_device_pixels(bounds: Option<FloatRect>) -> Reach<IntRect> {
+    antialiased_reach_of(reach_within_extent_limit(bounds))
 }
 
 /// What the geometries of every space of a tree share: the order its spatial nodes are filled in, and what it culls.
@@ -108291,12 +108306,30 @@ pub struct WhatEverySpaceOfTreeShares {
 
 impl WhatEverySpaceOfTreeShares {
     pub fn of(tree: &VisualContextTree) -> Rc<Self> {
+        Self::of_tree_leaving_out(tree, &[], &[])
+    }
+
+    /// As `of`, for rasters that leave out the clips and effects `clips_left_out` and `effects_left_out` mark.
+    pub(crate) fn of_tree_leaving_out(
+        tree: &VisualContextTree,
+        clips_left_out: &[bool],
+        effects_left_out: &[bool],
+    ) -> Rc<Self> {
+        let is_marked = |marks: &[bool], index: u32| marks.get(index as usize).copied().unwrap_or(false);
         let mut culling = TreeCullingScratch::default();
-        tree.fill_culling_scratch(&mut culling);
+        tree.fill_culling_scratch_leaving_out(
+            &mut culling,
+            |clip| is_marked(clips_left_out, clip.0),
+            |effect| is_marked(effects_left_out, effect.0),
+        );
         Rc::new(Self {
             spatial_dependency_order: tree.spatial_dependency_order(),
             culling,
         })
+    }
+
+    pub(crate) fn spatial_dependency_order(&self) -> &[u32] {
+        &self.spatial_dependency_order
     }
 }
 
@@ -108358,6 +108391,24 @@ impl RasterSpaceGeometry {
         } else {
             spaces.clips_left_to_composite(space, tree)
         };
+        Self::with_world_leaving_clips_to_composite(
+            tree,
+            raster_scroll_offsets,
+            world,
+            what_every_space_of_tree_shares,
+            clips_left_to_composite,
+        )
+    }
+
+    /// As `with_world`, for a raster that leaves the clips `clips_left_to_composite` marks to be applied as it is
+    /// composited.
+    pub(crate) fn with_world_leaving_clips_to_composite(
+        tree: &VisualContextTree,
+        raster_scroll_offsets: Vec<FloatPoint>,
+        world: Rc<WorldTransforms>,
+        what_every_space_of_tree_shares: &Rc<WhatEverySpaceOfTreeShares>,
+        clips_left_to_composite: Rc<[bool]>,
+    ) -> Self {
         let mut rastered_affine_clip_chain_bounds_by_clip: Vec<Option<FloatRect>> = vec![None; tree.clip_nodes.len()];
         let mut rastered_affine_own_clip_bounds_by_clip: Vec<Option<FloatRect>> = vec![None; tree.clip_nodes.len()];
         tree.visit_clip_nodes_parents_first(|index| {
@@ -108454,6 +108505,29 @@ impl RasterSpaceGeometry {
         read_reach_of_filters_left_out: Option<i32>,
         bounds_of_rastered_clips: impl FnOnce(ClipNodeIndex, ClipNodeIndex) -> Option<FloatRect>,
     ) -> Reach<IntRect> {
+        antialiased_reach_of(self.bounds_of_content_inside_composited_effect(
+            list,
+            filters_inside_composited_effects,
+            drawn_within,
+            context,
+            composited_effect,
+            read_reach_of_filters_left_out,
+            bounds_of_rastered_clips,
+        ))
+    }
+
+    /// As `reach_of_content_inside_composited_effect`, without the margin antialiasing can show content past.
+    #[allow(clippy::too_many_arguments)]
+    pub fn bounds_of_content_inside_composited_effect(
+        &self,
+        list: &FiltersAndClipsOfList<'_>,
+        filters_inside_composited_effects: &FiltersOfEffects,
+        drawn_within: FloatRect,
+        context: ContextRef,
+        composited_effect: EffectNodeIndex,
+        read_reach_of_filters_left_out: Option<i32>,
+        bounds_of_rastered_clips: impl FnOnce(ClipNodeIndex, ClipNodeIndex) -> Option<FloatRect>,
+    ) -> Reach<FloatRect> {
         if self.shows_nothing_of(drawn_within, context) {
             return Reach::Nothing;
         }
@@ -108486,7 +108560,7 @@ impl RasterSpaceGeometry {
                 let twice_read_reach = 2.0 * read_reach as f32;
                 Some(bounds.inflated(twice_read_reach, twice_read_reach))
             });
-        antialiased_reach_in_device_pixels(intersect_bounds(
+        reach_within_extent_limit(intersect_bounds(
             intersect_bounds(bounds, bounds_of_clips_inside_composited_effect),
             clips_entered_within_widened_by_what_filters_left_out_read,
         ))
@@ -108719,6 +108793,282 @@ impl RunGroups {
 
     pub fn group_of_run(&self, run_index: usize) -> RunGroupIndex {
         RunGroupIndex(self.group_of_run[run_index] as usize)
+    }
+}
+
+FILE: Libraries/LibCompositing/Rust/src/display_list/raster_inside_context.rs
+/*
+ * Copyright (c) 2026-present, the Ladybird developers.
+ *
+ * SPDX-License-Identifier: BSD-2-Clause
+ */
+
+//! Rasters of what a display list draws inside one visual context alone, such as the drag image of an element. What is
+//! drawn inside the context lands in the coordinates of its spatial node, without the transforms, effects and clips
+//! that the context is inside.
+
+use crate::display_list::commands::{ContextRef, DisplayListCommandRun, EffectNodeIndex};
+use crate::display_list::effect_clip_plan::EffectClipPlan;
+use crate::display_list::effect_geometry::{FiltersOfEffects, nearest_effects_at_or_above_where};
+use crate::display_list::placement::{FiltersAndClipsOfList, RasterSpaceGeometry, WhatEverySpaceOfTreeShares};
+use crate::display_list::reach::Reach;
+use crate::display_list::replay::ReplaySelection;
+use crate::visual_context::{RasterRoot, VisualContextTree, WorldTransforms};
+use libgfx_rust::{FloatMatrix4x4, FloatPoint, FloatRect, translation_matrix};
+use libipc_rust::wire::{Decode, Encode};
+use std::collections::HashMap;
+use std::rc::Rc;
+
+#[derive(Clone, Copy, Debug, PartialEq, Encode, Decode)]
+pub struct RasterInsideContext {
+    pub context: ContextRef,
+    /// The raster's pixels per unit of the coordinates of the context's spatial node.
+    pub raster_scale: f32,
+    /// Where the raster's top left is, in the coordinates of the context's spatial node times the scale.
+    pub origin: FloatPoint,
+}
+
+impl RasterInsideContext {
+    pub fn is_valid_under(&self, tree: &VisualContextTree) -> bool {
+        tree.context_is_valid(self.context)
+            && self.raster_scale.is_finite()
+            && self.raster_scale > 0.0
+            && self.origin.x.is_finite()
+            && self.origin.y.is_finite()
+    }
+
+    pub fn composited_effect(&self) -> Option<EffectNodeIndex> {
+        (!self.context.effect.is_none()).then_some(self.context.effect)
+    }
+
+    pub fn clips_left_to_composite(&self, tree: &VisualContextTree) -> Vec<bool> {
+        tree.clips_at_and_above(self.context.clip)
+    }
+
+    /// Replays everything inside the context, in the coordinates of its spatial node. The context's effect and clip
+    /// and those around them are left to the compositor, which composites none of them.
+    pub fn replay_selection<'a>(&self, clips_left_to_composite: &'a [bool]) -> ReplaySelection<'a> {
+        ReplaySelection {
+            clips_left_to_composite: Some(clips_left_to_composite),
+            composited_effect: self.composited_effect(),
+            raster_root: Some(raster_root(self.context, self.raster_scale)),
+            composites_nothing_left_out: true,
+            ..ReplaySelection::default()
+        }
+    }
+
+    /// The matrix the raster's canvas starts the replay with.
+    pub fn canvas_matrix(&self) -> FloatMatrix4x4 {
+        translation_matrix(-self.origin.x, -self.origin.y, 0.0)
+    }
+}
+
+fn raster_root(context: ContextRef, raster_scale: f32) -> RasterRoot {
+    RasterRoot {
+        anchor: context.spatial,
+        raster_scale,
+    }
+}
+
+/// Where content drawn inside `context` lands in a raster of the context at its own scale under `scroll_offsets`,
+/// before the raster moves it to its origin.
+pub fn geometry_inside_context(
+    tree: &VisualContextTree,
+    scroll_offsets: &[FloatPoint],
+    context: ContextRef,
+) -> RasterSpaceGeometry {
+    let clips_left_out = tree.clips_at_and_above(context.clip);
+    let what_every_space_of_tree_shares = WhatEverySpaceOfTreeShares::of_tree_leaving_out(
+        tree,
+        &clips_left_out,
+        &tree.effects_at_and_above(context.effect),
+    );
+    let mut world = WorldTransforms::default();
+    world.fill(
+        tree,
+        what_every_space_of_tree_shares.spatial_dependency_order(),
+        scroll_offsets,
+        Some(FloatMatrix4x4::identity()),
+        Some(raster_root(context, 1.0)),
+    );
+    RasterSpaceGeometry::with_world_leaving_clips_to_composite(
+        tree,
+        scroll_offsets.to_vec(),
+        Rc::new(world),
+        &what_every_space_of_tree_shares,
+        clips_left_out.into(),
+    )
+}
+
+/// The bounds of what `runs` draw inside `context`, through `geometry` from `geometry_inside_context`, spread by the
+/// filters inside the context and within the clips inside it. A run whose filtered bounds cannot be mapped into the
+/// raster is bounded by where its ink lands.
+pub fn bounds_of_runs_inside_context(
+    tree: &VisualContextTree,
+    runs: &[DisplayListCommandRun],
+    context: ContextRef,
+    geometry: &RasterSpaceGeometry,
+) -> Reach<FloatRect> {
+    let Some(effect_clips) = EffectClipPlan::new(tree, runs) else {
+        return Reach::Nothing;
+    };
+    let composited_effect = context.effect;
+    let innermost_composited_effect_by_effect_index =
+        nearest_effects_at_or_above_where(tree, |effect, _| effect == composited_effect);
+    let filters_inside_context = FiltersOfEffects::of(tree, Some(&innermost_composited_effect_by_effect_index), false);
+    let list = FiltersAndClipsOfList {
+        tree,
+        filters: &filters_inside_context,
+        effect_clips: &effect_clips,
+    };
+    let mut rastered_bounds_of_clips_by_first_and_end_clip = HashMap::new();
+    let mut clips_without_rastered_bounds = Vec::new();
+    runs.iter()
+        .filter(|run| !run.ink_bounds.is_empty())
+        .fold(Reach::Nothing, |bounds, run| {
+            let ink_bounds = run.ink_bounds.to_float();
+            let bounds_of_run = match geometry.bounds_of_content_inside_composited_effect(
+                &list,
+                &filters_inside_context,
+                ink_bounds,
+                run.context,
+                composited_effect,
+                None,
+                |first_clip, end_clip| {
+                    geometry.rastered_bounds_of_clips_from_up_to(
+                        tree,
+                        first_clip,
+                        end_clip,
+                        &mut rastered_bounds_of_clips_by_first_and_end_clip,
+                        &mut clips_without_rastered_bounds,
+                    )
+                },
+            ) {
+                Reach::Anywhere => geometry
+                    .world
+                    .bounds_in_root_of_rect_drawn_in(run.context.spatial, ink_bounds)
+                    .map_or(Reach::Nothing, Reach::Within),
+                bounds_of_run => bounds_of_run,
+            };
+            bounds.united(bounds_of_run)
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::display_list::commands::ClipNodeIndex;
+    use crate::display_list::test_fixtures::{
+        GREEN, ListOfOneChunk, effects, fill, transform, tree_with_document_scroller,
+    };
+    use crate::visual_context::{ClipNodeData, EffectNodeData, EffectsData, SpatialData};
+    use libgfx_rust::{CompositingAndBlendingOperator, IntRect};
+
+    fn blurred() -> EffectNodeData {
+        EffectNodeData::Effects(EffectsData {
+            isolation: false,
+            opacity: 1.0,
+            blend_mode: CompositingAndBlendingOperator::Normal,
+            filter: Some(std::sync::Arc::new(
+                libgfx_rust::filter::Filter::blur(4.0, 4.0, None).serialize(),
+            )),
+            backdrop_filter: None,
+        })
+    }
+
+    fn context_in_scrolled_scroller() -> (VisualContextTree, ContextRef, Vec<FloatPoint>) {
+        let (mut tree, _, contexts) = tree_with_document_scroller(&[IntRect::new(0, 0, 200, 200)]);
+        let scroller = contexts[1];
+        let clip = tree.append_clip(
+            ClipNodeData::rect_clip(FloatRect::new(0.0, 0.0, 0.0, 0.0)),
+            ClipNodeIndex::NONE,
+            scroller.spatial,
+        );
+        let blur = tree.append_effect(blurred(), scroller.effect, scroller.spatial, clip);
+        let fade = tree.append_effect(
+            effects(0.5, CompositingAndBlendingOperator::Normal),
+            blur,
+            scroller.spatial,
+            clip,
+        );
+        let context = ContextRef {
+            spatial: scroller.spatial,
+            clip,
+            effect: fade,
+        };
+        let mut scroll_offsets = vec![FloatPoint::default(); tree.spatial_nodes.len()];
+        scroll_offsets[scroller.spatial.0 as usize] = FloatPoint { x: 0.0, y: 300.0 };
+        (tree, context, scroll_offsets)
+    }
+
+    fn bounds_of_fill_drawn_in(
+        tree: &VisualContextTree,
+        drawn_in: ContextRef,
+        inside: ContextRef,
+        scroll_offsets: &[FloatPoint],
+    ) -> Reach<FloatRect> {
+        let list = ListOfOneChunk::default().with(fill(IntRect::new(50, 700, 40, 20), GREEN), drawn_in);
+        let runs: Vec<DisplayListCommandRun> = list.storage().runs().copied().collect();
+        let geometry = geometry_inside_context(tree, scroll_offsets, inside);
+        bounds_of_runs_inside_context(tree, &runs, inside, &geometry)
+    }
+
+    #[test]
+    fn bounds_inside_a_context_leave_out_the_scrolling_clips_and_filters_around_it() {
+        let (tree, context, scroll_offsets) = context_in_scrolled_scroller();
+        assert_eq!(
+            bounds_of_fill_drawn_in(&tree, context, context, &scroll_offsets),
+            Reach::Within(FloatRect::new(50.0, 700.0, 40.0, 20.0))
+        );
+    }
+
+    #[test]
+    fn bounds_inside_a_context_spread_through_the_filters_inside_it() {
+        let (mut tree, context, scroll_offsets) = context_in_scrolled_scroller();
+        let blurred_inside = tree.append_effect_node_under(context, blurred());
+        let unblurred = FloatRect::new(50.0, 700.0, 40.0, 20.0);
+        let Reach::Within(bounds) = bounds_of_fill_drawn_in(&tree, blurred_inside, context, &scroll_offsets) else {
+            panic!("a blurred fill has bounds");
+        };
+        assert!(bounds.contains_rect(unblurred) && bounds != unblurred);
+    }
+
+    #[test]
+    fn bounds_inside_a_context_of_filtered_content_in_a_3d_space_are_where_its_ink_lands() {
+        let (mut tree, context, scroll_offsets) = context_in_scrolled_scroller();
+        let blurred_inside = tree.append_effect_node_under(context, blurred());
+        let mut depth = transform(FloatRect::new(0.0, 0.0, 800.0, 600.0));
+        depth.matrix = translation_matrix(0.0, 0.0, 1.0);
+        let raised = ContextRef {
+            spatial: tree.append_spatial(SpatialData::Transform(depth), context.spatial),
+            ..blurred_inside
+        };
+        assert_eq!(
+            bounds_of_fill_drawn_in(&tree, raised, context, &scroll_offsets),
+            Reach::Within(FloatRect::new(50.0, 700.0, 40.0, 20.0))
+        );
+    }
+
+    #[test]
+    fn a_replay_inside_a_context_leaves_out_its_clip_and_effect_and_those_around_them() {
+        let (tree, context, _) = context_in_scrolled_scroller();
+        let inside_context = RasterInsideContext {
+            context,
+            raster_scale: 2.0,
+            origin: FloatPoint { x: 100.0, y: 1400.0 },
+        };
+        let clips_left_to_composite = inside_context.clips_left_to_composite(&tree);
+        let selection = inside_context.replay_selection(&clips_left_to_composite);
+        assert_eq!(selection.composited_effect, Some(context.effect));
+        assert!(selection.composites_nothing_left_out);
+        assert_eq!(&*clips_left_to_composite, &[true][..]);
+        assert_eq!(
+            selection.raster_root,
+            Some(RasterRoot {
+                anchor: context.spatial,
+                raster_scale: 2.0
+            })
+        );
     }
 }
 
@@ -109903,6 +110253,8 @@ pub struct ReplaySelection<'a> {
     /// The node whose subtree the replay draws in its own coordinates, for rasters of a space whose anchor the
     /// compositor animates.
     pub raster_root: Option<RasterRoot>,
+    /// Whether nothing applies the effects and clips the replay leaves to the compositor, so that they cull nothing.
+    pub composites_nothing_left_out: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -109946,19 +110298,19 @@ fn effects_and_clips_left_to_composite_around(
     let Some(composited_effect) = composited_effect else {
         return (Vec::new(), Vec::new());
     };
-    let mut effects_left_to_composite = vec![false; tree.effect_nodes.len()];
-    let mut effect = composited_effect;
-    while !effect.is_none() {
-        effects_left_to_composite[effect.0 as usize] = true;
-        effect = tree.effect_nodes[effect.0 as usize].parent;
-    }
-    let mut clips_left_to_composite = vec![false; tree.clip_nodes.len()];
-    let mut clip = effect_clips.output_clip(composited_effect);
-    while !clip.is_none() {
-        clips_left_to_composite[clip.0 as usize] = true;
-        clip = tree.clip_nodes[clip.0 as usize].parent;
-    }
-    (effects_left_to_composite, clips_left_to_composite)
+    (
+        tree.effects_at_and_above(composited_effect),
+        tree.clips_at_and_above(effect_clips.output_clip(composited_effect)),
+    )
+}
+
+fn clip_is_left_to_composite(
+    clips_left_to_composite: Option<&[bool]>,
+    clips_left_to_composite_around_composited_effect: &[bool],
+    clip: ClipNodeIndex,
+) -> bool {
+    let is_marked = |clips: &[bool]| clips.get(clip.0 as usize).copied().unwrap_or(false);
+    clips_left_to_composite.is_some_and(is_marked) || is_marked(clips_left_to_composite_around_composited_effect)
 }
 
 fn replay_clip_of(clip: &crate::visual_context::ClipData) -> ReplayClip {
@@ -110083,14 +110435,11 @@ fn enclosing_int_rect_if_representable(rect: FloatRect) -> Option<IntRect> {
 
 impl<Painter: ReplayPainter + ?Sized> ReplayDriver<'_, Painter> {
     fn clip_is_left_to_composite(&self, clip: ClipNodeIndex) -> bool {
-        self.selection
-            .clips_left_to_composite
-            .is_some_and(|clips| clips.get(clip.0 as usize).copied().unwrap_or(false))
-            || self
-                .clips_left_to_composite_around_composited_effect
-                .get(clip.0 as usize)
-                .copied()
-                .unwrap_or(false)
+        clip_is_left_to_composite(
+            self.selection.clips_left_to_composite,
+            &self.clips_left_to_composite_around_composited_effect,
+            clip,
+        )
     }
 
     // Under dynamic MSAA, Skia rasters some content, such as antialiased rounded rects, differently into a layer than
@@ -110757,9 +111106,22 @@ impl<'a, Painter: ReplayPainter + ?Sized> ReplayDriver<'a, Painter> {
         let replay_base_matrix = painter.canvas_matrix();
         let effect_clips = display_list.effect_clip_plan(tree);
         let mut scratch = take_replay_scratch_storage();
-        tree.fill_culling_scratch(&mut scratch.culling);
         let (effects_left_to_composite, clips_left_to_composite) =
             effects_and_clips_left_to_composite_around(tree, effect_clips, selection.composited_effect);
+        if selection.composites_nothing_left_out {
+            tree.fill_culling_scratch_leaving_out(
+                &mut scratch.culling,
+                |clip| clip_is_left_to_composite(selection.clips_left_to_composite, &clips_left_to_composite, clip),
+                |effect| {
+                    effects_left_to_composite
+                        .get(effect.0 as usize)
+                        .copied()
+                        .unwrap_or(false)
+                },
+            );
+        } else {
+            tree.fill_culling_scratch(&mut scratch.culling);
+        }
         let mut driver = ReplayDriver {
             tree,
             display_list,
@@ -112322,6 +112684,36 @@ mod tests {
             &mut painter,
         );
         assert_eq!(painter.backdrop_base_colors, vec![white, Color::TRANSPARENT]);
+    }
+
+    #[test]
+    fn a_replay_that_composites_nothing_left_out_is_not_culled_by_an_empty_clip_it_leaves_out() {
+        let mut tree = identity_tree();
+        let empty_clip = root_clip(&mut tree, FloatRect::new(0.0, 0.0, 0.0, 0.0));
+        let context = ContextRef {
+            clip: empty_clip,
+            ..ContextRef::default()
+        };
+        let list = list_of_runs(&[run(VISUAL_VIEWPORT_NODE_INDEX, context, visible_bounds())]);
+        let clips_left_out = [true];
+        let replays_the_run = |composites_nothing_left_out| {
+            let mut painter = RecordingPainter::new();
+            replay_display_list(
+                &tree,
+                &list,
+                Color::TRANSPARENT,
+                &ReplayFrame::unscrolled(0),
+                ReplaySelection {
+                    clips_left_to_composite: Some(&clips_left_out),
+                    composites_nothing_left_out,
+                    ..ReplaySelection::default()
+                },
+                &mut painter,
+            );
+            painter.events.iter().any(|event| matches!(event, PainterEvent::Run(_)))
+        };
+        assert!(!replays_the_run(false));
+        assert!(replays_the_run(true));
     }
 
     #[test]
@@ -123749,6 +124141,7 @@ pub type Gfx_IntRect = libgfx_rust::IntRect;
 pub type Gfx_FloatRect = libgfx_rust::FloatRect;
 pub type Gfx_Color = libgfx_rust::Color;
 pub type Compositing_VisualContextTree = Arc<VisualContextTree>;
+pub type Compositing_RasterInsideContext = crate::display_list::raster_inside_context::RasterInsideContext;
 pub type Compositing_ScrollStateSnapshot = crate::scrolling::ScrollStateSnapshot;
 pub type Compositing_DisplayList = SharedDisplayList;
 pub type Compositing_LayerPlan = LayerPlanOnWire;
@@ -131804,6 +132197,17 @@ impl TreeCullingScratch {
 
 impl VisualContextTree {
     pub fn fill_culling_scratch(&self, scratch: &mut TreeCullingScratch) {
+        self.fill_culling_scratch_leaving_out(scratch, |_| false, |_| false);
+    }
+
+    /// As `fill_culling_scratch`, for a replay that leaves out the clips and effects `clip_is_left_out` and
+    /// `effect_is_left_out` hold for, which cull nothing.
+    pub fn fill_culling_scratch_leaving_out(
+        &self,
+        scratch: &mut TreeCullingScratch,
+        clip_is_left_out: impl Fn(ClipNodeIndex) -> bool,
+        effect_is_left_out: impl Fn(EffectNodeIndex) -> bool,
+    ) {
         scratch.clear();
         scratch.clip_depths.resize(self.clip_nodes.len(), 0);
         scratch
@@ -131820,14 +132224,38 @@ impl VisualContextTree {
                 )
             };
             scratch.clip_depths[index] = parent_depth + 1;
-            scratch.clip_has_empty_effective_clip[index] = node.clips_everything || parent_is_empty;
+            scratch.clip_has_empty_effective_clip[index] =
+                (node.clips_everything && !clip_is_left_out(ClipNodeIndex(index as u32))) || parent_is_empty;
         });
         scratch.effect_culls_everything.resize(self.effect_nodes.len(), false);
         self.visit_effect_nodes_parents_first(|index| {
             let node = &self.effect_nodes[index];
             let parent_culls = !node.parent.is_none() && scratch.effect_culls_everything[node.parent.0 as usize];
-            scratch.effect_culls_everything[index] = node.data.culls_everything() || parent_culls;
+            scratch.effect_culls_everything[index] =
+                (node.data.culls_everything() && !effect_is_left_out(EffectNodeIndex(index as u32))) || parent_culls;
         });
+    }
+
+    /// Per clip node, whether it is `clip` or above it.
+    pub fn clips_at_and_above(&self, clip: ClipNodeIndex) -> Vec<bool> {
+        let mut clips = vec![false; self.clip_nodes.len()];
+        let mut clip = clip;
+        while !clip.is_none() {
+            clips[clip.0 as usize] = true;
+            clip = self.clip_nodes[clip.0 as usize].parent;
+        }
+        clips
+    }
+
+    /// Per effect node, whether it is `effect` or above it.
+    pub fn effects_at_and_above(&self, effect: EffectNodeIndex) -> Vec<bool> {
+        let mut effects = vec![false; self.effect_nodes.len()];
+        let mut effect = effect;
+        while !effect.is_none() {
+            effects[effect.0 as usize] = true;
+            effect = self.effect_nodes[effect.0 as usize].parent;
+        }
+        effects
     }
 
     fn begin_hit_test_walk(
@@ -670486,432 +670914,3 @@ pub fn temporal_duration_from_internal(
     // 8. Else if largestUnit is millisecond, then
     else if largest_unit == Unit::Millisecond {
         // a. Set microseconds to floor(nanoseconds / 1000).
-        let (microseconds_value, nanoseconds_remainder) = divide(&absolute_nanoseconds, &NANOSECONDS_PER_MICROSECOND);
-
-        // b. Set nanoseconds to nanoseconds modulo 1000.
-        nanoseconds = unsigned_to_double(&nanoseconds_remainder);
-
-        // c. Set milliseconds to floor(microseconds / 1000).
-        let (milliseconds_value, microseconds_remainder) = divide(&microseconds_value, &MICROSECONDS_PER_MILLISECOND);
-        milliseconds = unsigned_to_double(&milliseconds_value);
-
-        // d. Set microseconds to microseconds modulo 1000.
-        microseconds = unsigned_to_double(&microseconds_remainder);
-    }
-    // 9. Else if largestUnit is microsecond, then
-    else if largest_unit == Unit::Microsecond {
-        // a. Set microseconds to floor(nanoseconds / 1000).
-        let (microseconds_value, nanoseconds_remainder) = divide(&absolute_nanoseconds, &NANOSECONDS_PER_MICROSECOND);
-        microseconds = unsigned_to_double(&microseconds_value);
-
-        // b. Set nanoseconds to nanoseconds modulo 1000.
-        nanoseconds = unsigned_to_double(&nanoseconds_remainder);
-    }
-    // 10. Else,
-    else {
-        // a. Assert: largestUnit is nanosecond.
-        assert!(largest_unit == Unit::Nanosecond);
-        nanoseconds = unsigned_to_double(&absolute_nanoseconds);
-    }
-
-    // 11. NOTE: When largestUnit is millisecond, microsecond, or nanosecond, milliseconds, microseconds, or nanoseconds
-    //     may be an unsafe integer. In this case, care must be taken when implementing the calculation using floating
-    //     point arithmetic. It can be implemented in C++ using std::fma(). String manipulation will also give an exact
-    //     result, since the multiplication is by a power of 10.
-
-    // 12. Return ? CreateTemporalDuration(internalDuration.[[Date]].[[Years]], internalDuration.[[Date]].[[Months]], internalDuration.[[Date]].[[Weeks]], internalDuration.[[Date]].[[Days]] + days × sign, hours × sign, minutes × sign, seconds × sign, milliseconds × sign, microseconds × sign, nanoseconds × sign).
-    create_temporal_duration(
-        vm,
-        DurationFields {
-            years: internal_duration.date.years,
-            months: internal_duration.date.months,
-            weeks: internal_duration.date.weeks,
-            days: internal_duration.date.days + (days * sign),
-            hours: hours * sign,
-            minutes: minutes * sign,
-            seconds: seconds * sign,
-            milliseconds: milliseconds * sign,
-            microseconds: microseconds * sign,
-            nanoseconds: nanoseconds * sign,
-        },
-        None,
-    )
-}
-
-// 7.5.9 CreateDateDurationRecord ( years, months, weeks, days ), https://tc39.es/proposal-temporal/#sec-temporal-createdatedurationrecord
-pub fn create_date_duration_record(
-    vm: &Vm,
-    years: f64,
-    months: f64,
-    weeks: f64,
-    days: f64,
-) -> ThrowCompletionOr<DateDuration> {
-    // 1. If IsValidDuration(years, months, weeks, days, 0, 0, 0, 0, 0, 0) is false, throw a RangeError exception.
-    if !is_valid_duration(&DurationFields {
-        years,
-        months,
-        weeks,
-        days,
-        ..DurationFields::default()
-    }) {
-        return vm.throw_completion(ErrorKind::RangeError, ErrorType::TemporalInvalidDuration, &[]);
-    }
-
-    // 2. Return Date Duration Record { [[Years]]: ℝ(𝔽(years)), [[Months]]: ℝ(𝔽(months)), [[Weeks]]: ℝ(𝔽(weeks)), [[Days]]: ℝ(𝔽(days))  }.
-    Ok(DateDuration {
-        years,
-        months,
-        weeks,
-        days,
-    })
-}
-
-// 7.5.10 AdjustDateDurationRecord ( dateDuration, days [ , weeks [ , months ] ] ), https://tc39.es/proposal-temporal/#sec-temporal-adjustdatedurationrecord
-pub fn adjust_date_duration_record(
-    vm: &Vm,
-    date_duration: &DateDuration,
-    days: f64,
-    weeks: Option<f64>,
-    months: Option<f64>,
-) -> ThrowCompletionOr<DateDuration> {
-    // 1. If weeks is not present, set weeks to dateDuration.[[Weeks]].
-    let weeks = weeks.unwrap_or(date_duration.weeks);
-
-    // 2. If months is not present, set months to dateDuration.[[Months]].
-    let months = months.unwrap_or(date_duration.months);
-
-    // 3. Return ? CreateDateDurationRecord(dateDuration.[[Years]], months, weeks, days).
-    create_date_duration_record(vm, date_duration.years, months, weeks, days)
-}
-
-// 7.5.11 CombineDateAndTimeDuration ( dateDuration, timeDuration ), https://tc39.es/proposal-temporal/#sec-temporal-combinedateandtimeduration
-pub fn combine_date_and_time_duration(date_duration: DateDuration, time_duration: TimeDuration) -> InternalDuration {
-    // 1. Let dateSign be DateDurationSign(dateDuration).
-    let date_sign = date_duration_sign(&date_duration);
-
-    // 2. Let timeSign be TimeDurationSign(timeDuration).
-    let time_sign = time_duration_sign(&time_duration);
-
-    // 3. Assert: If dateSign ≠ 0 and timeSign ≠ 0, dateSign = timeSign.
-    if date_sign != 0 && time_sign != 0 {
-        assert!(date_sign == time_sign);
-    }
-
-    // 4. Return Internal Duration Record { [[Date]]: dateDuration, [[Time]]: timeDuration  }.
-    InternalDuration {
-        date: date_duration,
-        time: time_duration,
-    }
-}
-
-// 7.5.12 ToTemporalDuration ( item ), https://tc39.es/proposal-temporal/#sec-temporal-totemporalduration
-pub fn to_temporal_duration(vm: &Vm, item: Value) -> ThrowCompletionOr<Gc<Duration>> {
-    // 1. If item is an Object and item has an [[InitializedTemporalDuration]] internal slot, then
-    if item.is_object()
-        && let Some(duration) = item.as_object().downcast::<Duration>()
-    {
-        // a. Return ! CreateTemporalDuration(item.[[Years]], item.[[Months]], item.[[Weeks]], item.[[Days]], item.[[Hours]], item.[[Minutes]], item.[[Seconds]], item.[[Milliseconds]], item.[[Microseconds]], item.[[Nanoseconds]]).
-        return Ok(create_temporal_duration(vm, duration.fields(), None).must());
-    }
-
-    // 2. If item is not an Object, then
-    if !item.is_object() {
-        // a. If item is not a String, throw a TypeError exception.
-        if !item.is_string() {
-            return vm.throw_completion(ErrorKind::TypeError, ErrorType::NotAString, &[&item]);
-        }
-
-        // b. Return ? ParseTemporalDurationString(item).
-        let item = item.as_string().utf16_string();
-        return parse_temporal_duration_string(vm, Utf16View::of_string(&item));
-    }
-
-    // 3. Let result be a new Partial Duration Record with each field set to 0.
-    let mut result = PartialDuration::zero();
-
-    // 4. Let partial be ? ToTemporalPartialDurationRecord(item).
-    let partial = to_temporal_partial_duration_record(vm, item)?;
-
-    // 5. If partial.[[Years]] is not undefined, set result.[[Years]] to partial.[[Years]].
-    if partial.years.is_some() {
-        result.years = partial.years;
-    }
-
-    // 6. If partial.[[Months]] is not undefined, set result.[[Months]] to partial.[[Months]].
-    if partial.months.is_some() {
-        result.months = partial.months;
-    }
-
-    // 7. If partial.[[Weeks]] is not undefined, set result.[[Weeks]] to partial.[[Weeks]].
-    if partial.weeks.is_some() {
-        result.weeks = partial.weeks;
-    }
-
-    // 8. If partial.[[Days]] is not undefined, set result.[[Days]] to partial.[[Days]].
-    if partial.days.is_some() {
-        result.days = partial.days;
-    }
-
-    // 9. If partial.[[Hours]] is not undefined, set result.[[Hours]] to partial.[[Hours]].
-    if partial.hours.is_some() {
-        result.hours = partial.hours;
-    }
-
-    // 10. If partial.[[Minutes]] is not undefined, set result.[[Minutes]] to partial.[[Minutes]].
-    if partial.minutes.is_some() {
-        result.minutes = partial.minutes;
-    }
-
-    // 11. If partial.[[Seconds]] is not undefined, set result.[[Seconds]] to partial.[[Seconds]].
-    if partial.seconds.is_some() {
-        result.seconds = partial.seconds;
-    }
-
-    // 12. If partial.[[Milliseconds]] is not undefined, set result.[[Milliseconds]] to partial.[[Milliseconds]].
-    if partial.milliseconds.is_some() {
-        result.milliseconds = partial.milliseconds;
-    }
-
-    // 13. If partial.[[Microseconds]] is not undefined, set result.[[Microseconds]] to partial.[[Microseconds]].
-    if partial.microseconds.is_some() {
-        result.microseconds = partial.microseconds;
-    }
-
-    // 14. If partial.[[Nanoseconds]] is not undefined, set result.[[Nanoseconds]] to partial.[[Nanoseconds]].
-    if partial.nanoseconds.is_some() {
-        result.nanoseconds = partial.nanoseconds;
-    }
-
-    // 15. Return ? CreateTemporalDuration(result.[[Years]], result.[[Months]], result.[[Weeks]], result.[[Days]], result.[[Hours]], result.[[Minutes]], result.[[Seconds]], result.[[Milliseconds]], result.[[Microseconds]], result.[[Nanoseconds]]).
-    let field = |value: Option<f64>| value.expect("every field of the result is set");
-    create_temporal_duration(
-        vm,
-        DurationFields {
-            years: field(result.years),
-            months: field(result.months),
-            weeks: field(result.weeks),
-            days: field(result.days),
-            hours: field(result.hours),
-            minutes: field(result.minutes),
-            seconds: field(result.seconds),
-            milliseconds: field(result.milliseconds),
-            microseconds: field(result.microseconds),
-            nanoseconds: field(result.nanoseconds),
-        },
-        None,
-    )
-}
-
-fn sign_of_values(values: &[f64]) -> i8 {
-    // 1. For each value v of « ... », do
-    for &value in values {
-        // a. If v < 0, return -1.
-        if value < 0.0 {
-            return -1;
-        }
-
-        // b. If v > 0, return 1.
-        if value > 0.0 {
-            return 1;
-        }
-    }
-
-    // 2. Return 0.
-    0
-}
-
-// 7.5.13 DurationSign ( duration ), https://tc39.es/proposal-temporal/#sec-durationsign
-pub fn duration_sign(duration: &Duration) -> i8 {
-    // 1. For each value v of « duration.[[Years]], duration.[[Months]], duration.[[Weeks]], duration.[[Days]], duration.[[Hours]], duration.[[Minutes]], duration.[[Seconds]], duration.[[Milliseconds]], duration.[[Microseconds]], duration.[[Nanoseconds]] », do
-    //     a. If v < 0, return -1.
-    //     b. If v > 0, return 1.
-    // 2. Return 0.
-    sign_of_values(&duration.fields().values())
-}
-
-// 7.5.14 DateDurationSign ( dateDuration ), https://tc39.es/proposal-temporal/#sec-temporal-datedurationsign
-pub fn date_duration_sign(date_duration: &DateDuration) -> i8 {
-    // 1. For each value v of « dateDuration.[[Years]], dateDuration.[[Months]], dateDuration.[[Weeks]], dateDuration.[[Days]] », do
-    //     a. If v < 0, return -1.
-    //     b. If v > 0, return 1.
-    // 2. Return 0.
-    sign_of_values(&[
-        date_duration.years,
-        date_duration.months,
-        date_duration.weeks,
-        date_duration.days,
-    ])
-}
-
-// 7.5.15 InternalDurationSign ( internalDuration ), https://tc39.es/proposal-temporal/#sec-temporal-internaldurationsign
-pub fn internal_duration_sign(internal_duration: &InternalDuration) -> i8 {
-    // 1. Let dateSign be DateDurationSign(internalDuration.[[Date]]).
-    let date_sign = date_duration_sign(&internal_duration.date);
-
-    // 2. If dateSign ≠ 0, return dateSign.
-    if date_sign != 0 {
-        return date_sign;
-    }
-
-    // 3. Return TimeDurationSign(internalDuration.[[Time]]).
-    time_duration_sign(&internal_duration.time)
-}
-
-// 7.5.16 IsValidDuration ( years, months, weeks, days, hours, minutes, seconds, milliseconds, microseconds, nanoseconds ), https://tc39.es/proposal-temporal/#sec-isvalidduration
-pub fn is_valid_duration(fields: &DurationFields) -> bool {
-    // 1. Let sign be 0.
-    let mut sign = 0;
-
-    // 2. For each value v of « years, months, weeks, days, hours, minutes, seconds, milliseconds, microseconds, nanoseconds », do
-    for value in fields.values() {
-        // a. Assert: 𝔽(v) is finite.
-        assert!(value.is_finite());
-
-        // b. If v < 0, then
-        if value < 0.0 {
-            // i. If sign > 0, return false.
-            if sign > 0 {
-                return false;
-            }
-
-            // ii. Set sign to -1.
-            sign = -1;
-        }
-        // c. Else if v > 0, then
-        else if value > 0.0 {
-            // i. If sign < 0, return false.
-            if sign < 0 {
-                return false;
-            }
-
-            // ii. Set sign to 1.
-            sign = 1;
-        }
-    }
-
-    // 3. If abs(years) ≥ 2**32, return false.
-    if fields.years.abs() > f64::from(u32::MAX) {
-        return false;
-    }
-
-    // 4. If abs(months) ≥ 2**32, return false.
-    if fields.months.abs() > f64::from(u32::MAX) {
-        return false;
-    }
-
-    // 5. If abs(weeks) ≥ 2**32, return false.
-    if fields.weeks.abs() > f64::from(u32::MAX) {
-        return false;
-    }
-
-    // 6. Let normalizedNanoseconds be days × 86,400 × 10**9 + hours × 3600 × 10**9 + minutes × 60 × 10**9 + seconds × 10**9 + ℝ(𝔽(milliseconds)) × 10**6 + ℝ(𝔽(microseconds)) × 10**3 + ℝ(𝔽(nanoseconds)).
-    // 7. NOTE: The above step cannot be implemented directly using 64-bit floating-point arithmetic. Multiplying by
-    //          10**-3, 10**-6, and 10**-9 respectively may be imprecise when milliseconds, microseconds, or nanoseconds
-    //          is an unsafe integer. The step can be implemented by using 128-bit integers and performing all arithmetic
-    //          on nanosecond values. It could also be implemented in C++ with an implementation of std::remquo() with
-    //          sufficient bits in the quotient. String manipulation will also give an exact result, since the
-    //          multiplication is by a power of 10.
-    let normalized_nanoseconds = big_integer_from_double(fields.days) * &*NANOSECONDS_PER_DAY
-        + big_integer_from_double(fields.hours) * &*NANOSECONDS_PER_HOUR
-        + big_integer_from_double(fields.minutes) * &*NANOSECONDS_PER_MINUTE
-        + big_integer_from_double(fields.seconds) * &*NANOSECONDS_PER_SECOND
-        + big_integer_from_double(fields.milliseconds) * &*NANOSECONDS_PER_MILLISECOND
-        + big_integer_from_double(fields.microseconds) * &*NANOSECONDS_PER_MICROSECOND
-        + big_integer_from_double(fields.nanoseconds);
-
-    // 8. If abs(normalizedNanoseconds) ≥ 10**9 × 2**53, return false.
-    if magnitude_exceeds_max_time_duration(&normalized_nanoseconds) {
-        return false;
-    }
-
-    // 9. Return true.
-    true
-}
-
-// 7.5.17 DefaultTemporalLargestUnit ( duration ), https://tc39.es/proposal-temporal/#sec-temporal-defaulttemporallargestunit
-pub fn default_temporal_largest_unit(duration: &Duration) -> Unit {
-    // 1. If duration.[[Years]] ≠ 0, return YEAR.
-    if duration.years() != 0.0 {
-        return Unit::Year;
-    }
-
-    // 2. If duration.[[Months]] ≠ 0, return MONTH.
-    if duration.months() != 0.0 {
-        return Unit::Month;
-    }
-
-    // 3. If duration.[[Weeks]] ≠ 0, return WEEK.
-    if duration.weeks() != 0.0 {
-        return Unit::Week;
-    }
-
-    // 4. If duration.[[Days]] ≠ 0, return DAY.
-    if duration.days() != 0.0 {
-        return Unit::Day;
-    }
-
-    // 5. If duration.[[Hours]] ≠ 0, return HOUR.
-    if duration.hours() != 0.0 {
-        return Unit::Hour;
-    }
-
-    // 6. If duration.[[Minutes]] ≠ 0, return MINUTE.
-    if duration.minutes() != 0.0 {
-        return Unit::Minute;
-    }
-
-    // 7. If duration.[[Seconds]] ≠ 0, return SECOND.
-    if duration.seconds() != 0.0 {
-        return Unit::Second;
-    }
-
-    // 8. If duration.[[Milliseconds]] ≠ 0, return MILLISECOND.
-    if duration.milliseconds() != 0.0 {
-        return Unit::Millisecond;
-    }
-
-    // 9. If duration.[[Microseconds]] ≠ 0, return MICROSECOND.
-    if duration.microseconds() != 0.0 {
-        return Unit::Microsecond;
-    }
-
-    // 10. Return NANOSECOND.
-    Unit::Nanosecond
-}
-
-// 7.5.18 ToTemporalPartialDurationRecord ( temporalDurationLike ), https://tc39.es/proposal-temporal/#sec-temporal-totemporalpartialdurationrecord
-pub fn to_temporal_partial_duration_record(
-    vm: &Vm,
-    temporal_duration_like: Value,
-) -> ThrowCompletionOr<PartialDuration> {
-    // 1. If temporalDurationLike is not an Object, throw a TypeError exception.
-    if !temporal_duration_like.is_object() {
-        return vm.throw_completion(ErrorKind::TypeError, ErrorType::NotAnObject, &[&temporal_duration_like]);
-    }
-
-    // 2. Let result be a new partial Duration Record with each field set to undefined.
-    let mut result = PartialDuration::default();
-
-    // 3. NOTE: The following steps read properties and perform independent validation in alphabetical order.
-
-    let temporal_duration = temporal_duration_like.as_object();
-    let to_integral_if_defined =
-        |property: &crate::runtime::property_key::PropertyKey| -> ThrowCompletionOr<Option<f64>> {
-            let value = temporal_duration.get(vm, property)?;
-            if value.is_undefined() {
-                return Ok(None);
-            }
-            Ok(Some(to_integer_if_integral(
-                vm,
-                value,
-                ErrorType::TemporalInvalidDurationPropertyValueNonIntegral,
-                &[property, &value],
-            )?))
-        };
-    let names = &vm.names;
-
-    // 4. Let days be ? Get(temporalDurationLike, "days").
-    // 5. If days is not undefined, set result.[[Days]] to ? ToIntegerIfIntegral(days).
-    result.days = to_integral_if_defined(&names.days)?;
-
-    // 6. Let hours be ? Get(temporalDurationLike, "hours").
