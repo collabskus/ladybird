@@ -40,6 +40,7 @@
 #include <LibWeb/HTML/HTMLBodyElement.h>
 #include <LibWeb/HTML/HTMLDialogElement.h>
 #include <LibWeb/HTML/HTMLElement.h>
+#include <LibWeb/HTML/HTMLHeadingElement.h>
 #include <LibWeb/HTML/HTMLImageElement.h>
 #include <LibWeb/HTML/HTMLInputElement.h>
 #include <LibWeb/HTML/HTMLLabelElement.h>
@@ -1466,6 +1467,11 @@ Optional<Utf16String> HTMLElement::internal_content_attribute(Utf16FlyString con
 // https://html.spec.whatwg.org/multipage/dom.html#wai-aria
 Optional<Utf16String> HTMLElement::default_aria_state_or_property_value(Utf16FlyString const& state_or_property) const
 {
+    // https://w3c.github.io/html-aam/#el-h1-h6
+    // NB: The default aria-level of a heading element is the number in its tag name.
+    if (state_or_property == ARIA::AttributeNames::aria_level && is<HTMLHeadingElement>(*this))
+        return Utf16String::formatted("{}", local_name().code_unit_at(1) - '0');
+
     // Similarly, for a custom element element, the default ARIA state and property semantics, for a state or property
     // named stateOrProperty, are determined as follows:
     if (!is_custom())
@@ -1530,8 +1536,126 @@ Optional<GC::RootVector<GC::Ref<DOM::Element>>> HTMLElement::default_aria_state_
     return {};
 }
 
+// The default ARIA role of every element of the class `class_id`, for a class whose elements all have the same one.
+static Optional<ARIA::Role> default_role_of_class(DOM::NodeClassId class_id)
+{
+    using enum DOM::NodeClassId;
+    switch (class_id) {
+    // https://www.w3.org/TR/html-aria/#el-body
+    case HTMLBodyElement:
+        return ARIA::Role::generic;
+    // https://www.w3.org/TR/html-aria/#el-button
+    case HTMLButtonElement:
+        return ARIA::Role::button;
+    // https://www.w3.org/TR/html-aria/#el-data
+    case HTMLDataElement:
+        return ARIA::Role::generic;
+    case HTMLDataListElement:
+        return ARIA::Role::listbox;
+    // https://www.w3.org/TR/html-aria/#el-details
+    case HTMLDetailsElement:
+        return ARIA::Role::group;
+    // https://www.w3.org/TR/html-aria/#el-dialog
+    case HTMLDialogElement:
+        return ARIA::Role::dialog;
+    // https://www.w3.org/TR/html-aria/#el-div
+    case HTMLDivElement:
+        return ARIA::Role::generic;
+    case HTMLFieldSetElement:
+        return ARIA::Role::group;
+    // https://www.w3.org/TR/html-aria/#el-form
+    case HTMLFormElement:
+        return ARIA::Role::form;
+    // https://www.w3.org/TR/html-aria/#el-h1-h6
+    case HTMLHeadingElement:
+        return ARIA::Role::heading;
+    // https://www.w3.org/TR/html-aria/#el-hr
+    case HTMLHRElement:
+        return ARIA::Role::separator;
+    // https://www.w3.org/TR/html-aria/#el-html
+    case HTMLHtmlElement:
+        return ARIA::Role::document;
+    // https://www.w3.org/TR/html-aria/#el-menu
+    case HTMLMenuElement:
+        return ARIA::Role::list;
+    // https://www.w3.org/TR/html-aria/#el-meter
+    case HTMLMeterElement:
+        return ARIA::Role::meter;
+    // https://www.w3.org/TR/html-aria/#el-ol
+    case HTMLOListElement:
+        return ARIA::Role::list;
+    // https://www.w3.org/TR/html-aria/#el-optgroup
+    case HTMLOptGroupElement:
+        return ARIA::Role::group;
+    // https://www.w3.org/TR/html-aria/#el-output
+    case HTMLOutputElement:
+        return ARIA::Role::status;
+    // https://www.w3.org/TR/html-aria/#el-p
+    case HTMLParagraphElement:
+        return ARIA::Role::paragraph;
+    // https://www.w3.org/TR/html-aria/#el-pre
+    case HTMLPreElement:
+        return ARIA::Role::generic;
+    // https://www.w3.org/TR/html-aria/#el-progress
+    case HTMLProgressElement:
+        return ARIA::Role::progressbar;
+    // https://www.w3.org/TR/html-aria/#el-selectedcontent
+    case HTMLSelectedContentElement:
+        return ARIA::Role::generic;
+    // https://www.w3.org/TR/html-aria/#el-span
+    case HTMLSpanElement:
+        return ARIA::Role::generic;
+    // https://www.w3.org/TR/html-aria/#el-details
+    case HTMLSummaryElement:
+        return ARIA::Role::button;
+    // https://www.w3.org/TR/html-aria/#el-caption
+    case HTMLTableCaptionElement:
+        return ARIA::Role::caption;
+    // https://www.w3.org/TR/html-aria/#el-table
+    case HTMLTableElement:
+        return ARIA::Role::table;
+    // https://www.w3.org/TR/html-aria/#el-tr
+    case HTMLTableRowElement:
+        return ARIA::Role::row;
+    // https://www.w3.org/TR/html-aria/#el-tbody
+    // https://www.w3.org/TR/html-aria/#el-tfoot
+    // https://www.w3.org/TR/html-aria/#el-thead
+    case HTMLTableSectionElement:
+        return ARIA::Role::rowgroup;
+    // https://www.w3.org/TR/html-aria/#el-textarea
+    case HTMLTextAreaElement:
+        return ARIA::Role::textbox;
+    // https://www.w3.org/TR/html-aria/#el-time
+    case HTMLTimeElement:
+        return ARIA::Role::time;
+    // https://www.w3.org/TR/html-aria/#el-ul
+    case HTMLUListElement:
+        return ARIA::Role::list;
+    default:
+        return {};
+    }
+}
+
 Optional<ARIA::Role> HTMLElement::default_role() const
 {
+    // NB: A class whose elements' default role hangs on nothing but their class has no default_role() of its own. Being
+    //     a customized built-in element changes none of those roles.
+    if (auto role = default_role_of_class(node_class_id()); role.has_value())
+        return role;
+
+    // https://www.w3.org/TR/html-aria/#el-li
+    if (is_html_li_element()) {
+        for (auto ancestor = parent_element(); ancestor; ancestor = ancestor->parent_element()) {
+            if (ancestor->role_or_default() == ARIA::Role::list)
+                return ARIA::Role::listitem;
+        }
+        // https://w3c.github.io/core-aam/#roleMappingComputedRole
+        // When an element has a role but is not contained in the required context (for example, an orphaned listitem
+        // without the required accessible parent of role list), User Agents MUST ignore the role token, and return the
+        // computedrole as if the ignored role token had not been included.
+        return ARIA::Role::none;
+    }
+
     // https://html.spec.whatwg.org/multipage/dom.html#wai-aria
     // In addition to the rules there, for a custom element element, the default ARIA role semantics are determined as
     // follows:
@@ -1572,12 +1696,18 @@ Optional<ARIA::Role> HTMLElement::default_role() const
     // https://www.w3.org/TR/html-aria/#el-bdo
     if (local_name() == TagNames::bdo)
         return ARIA::Role::generic;
+    // https://www.w3.org/TR/html-aria/#el-blockquote
+    if (local_name() == TagNames::blockquote)
+        return ARIA::Role::blockquote;
     // https://www.w3.org/TR/html-aria/#el-code
     if (local_name() == TagNames::code)
         return ARIA::Role::code;
     // https://w3c.github.io/html-aam/#el-dd
     if (local_name() == TagNames::dd)
         return ARIA::Role::definition;
+    // https://www.w3.org/TR/html-aria/#el-del
+    if (local_name() == TagNames::del)
+        return ARIA::Role::deletion;
     // https://wpt.fyi/results/html-aam/dir-role.tentative.html
     if (local_name() == TagNames::dir)
         return ARIA::Role::list;
@@ -1623,6 +1753,9 @@ Optional<ARIA::Role> HTMLElement::default_role() const
     // https://www.w3.org/TR/html-aria/#el-i
     if (local_name() == TagNames::i)
         return ARIA::Role::generic;
+    // https://www.w3.org/TR/html-aria/#el-ins
+    if (local_name() == TagNames::ins)
+        return ARIA::Role::insertion;
     // https://www.w3.org/TR/html-aria/#el-main
     if (local_name() == TagNames::main)
         return ARIA::Role::main;
@@ -1632,6 +1765,9 @@ Optional<ARIA::Role> HTMLElement::default_role() const
     // https://www.w3.org/TR/html-aria/#el-nav
     if (local_name() == TagNames::nav)
         return ARIA::Role::navigation;
+    // https://www.w3.org/TR/html-aria/#el-q
+    if (local_name() == TagNames::q)
+        return ARIA::Role::generic;
     // https://www.w3.org/TR/html-aria/#el-s
     if (local_name() == TagNames::s)
         return ARIA::Role::deletion;
