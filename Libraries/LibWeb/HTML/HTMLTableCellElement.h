@@ -20,13 +20,8 @@ public:
     WebIDL::UnsignedLong col_span() const;
     WebIDL::UnsignedLong row_span() const;
 
-    void set_col_span(WebIDL::UnsignedLong);
-    void set_row_span(WebIDL::UnsignedLong);
-
     // Whether the cell's effective spans differ from what they were when this was last asked.
     bool take_table_span_change();
-
-    WebIDL::Long cell_index() const;
 
     virtual Optional<ARIA::Role> default_role() const override;
 

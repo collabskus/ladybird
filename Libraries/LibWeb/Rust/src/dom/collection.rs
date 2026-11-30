@@ -25,14 +25,18 @@ use core::cell::UnsafeCell;
 use core::marker::PhantomData;
 use core::marker::PhantomPinned;
 use core::mem::offset_of;
+use core::ops::ControlFlow;
+use core::ptr::NonNull;
 
 use libgc_api::Trace;
+use libgc_api::member::write_barrier;
 
 use super::child_index::element_children_stamp;
 use super::element::Element;
 use super::element_core::ClassNamesField;
 use super::hooks;
 use super::node::NodeCell;
+use super::node::heap_region_base;
 use super::node_class::NodeClassId;
 use super::node_core::COLLECTION_ATTRIBUTE_TYPE_COUNT;
 use super::node_core::NodeMember;
@@ -40,9 +44,11 @@ use super::node_ref::NodeRef;
 use super::strings::FlyStringField;
 use super::strings::OptionalFlyStringField;
 use super::strings::equals_ignoring_ascii_case;
+use super::strings::units_equal_ascii;
 use super::tree_version::dom_tree_version;
 use super::tree_version::last_stamp;
 use super::tree_version::take_next_stamp;
+use crate::html::table;
 use crate::stage::MainThread;
 
 super::trace::fields_without_cells!(CollectionFilter, CollectionScope, CollectionValidity);
@@ -89,6 +95,50 @@ pub enum CollectionFilter {
     NamespaceAndLocalName,
     /// The elements that have every class of the class names, of which there is at least one.
     ClassNames,
+    /// The area elements, which the areas attribute of a map element matches.
+    /// https://html.spec.whatwg.org/multipage/image-maps.html#dom-map-areas
+    AreaElements,
+    /// The option elements, which the options attribute of a datalist element matches.
+    /// https://html.spec.whatwg.org/multipage/form-elements.html#dom-datalist-options
+    OptionElements,
+    /// The tr elements, which the rows attribute of a table section matches among its children.
+    /// https://html.spec.whatwg.org/multipage/tables.html#dom-tbody-rows
+    RowElements,
+    /// The td and th elements, which the cells attribute of a tr element matches among its children.
+    /// https://html.spec.whatwg.org/multipage/tables.html#dom-tr-cells
+    CellElements,
+    /// The elements whose local name is "tbody", which the tBodies attribute of a table matches among its children.
+    /// https://html.spec.whatwg.org/multipage/tables.html#dom-table-tbodies
+    TBodyElements,
+    /// The rows of a table, in the order of its rows collection rather than in tree order, see html/table.rs.
+    /// https://html.spec.whatwg.org/multipage/tables.html#dom-table-rows
+    TableRows,
+}
+
+impl CollectionFilter {
+    /// The scope of the collection with this filter that its root keeps, see CachedCollections.
+    pub const fn scope_of_cached_collection(self) -> CollectionScope {
+        match self {
+            Self::RowElements | Self::CellElements | Self::TBodyElements => CollectionScope::Children,
+            _ => CollectionScope::Descendants,
+        }
+    }
+
+    /// Whether the filter matches the nodes of a class, or local name, of its own, and so has no names.
+    #[inline(always)]
+    const fn is_unnamed(self) -> bool {
+        matches!(
+            self,
+            Self::Host
+                | Self::All
+                | Self::AreaElements
+                | Self::OptionElements
+                | Self::RowElements
+                | Self::CellElements
+                | Self::TBodyElements
+                | Self::TableRows
+        )
+    }
 }
 
 /// https://dom.spec.whatwg.org/#concept-collection
@@ -338,10 +388,7 @@ impl CollectionCell {
     /// The names of a collection whose filter is a named one, see CollectionNames.
     #[inline(always)]
     fn names(&self) -> &CollectionNames {
-        debug_assert!(!matches!(
-            self.core().filter,
-            CollectionFilter::Host | CollectionFilter::All
-        ));
+        debug_assert!(!self.core().filter.is_unnamed());
         // SAFETY: Only a DOM::HTMLCollection has a named filter, and it embeds its names COLLECTION_NAMES_OFFSET bytes
         //         into its cell, which HTMLCollection.cpp asserts.
         unsafe {
@@ -389,7 +436,14 @@ fn element_matches(collection: &CollectionCell, element: Element<'_>) -> bool {
     let other_name = || names.other_name.get().expect("the filter has another name");
     let qualified_name = || element.core().qualified_name().as_string().raw_identity();
     match core.filter {
-        CollectionFilter::Host | CollectionFilter::All => unreachable!("the filter is a named one"),
+        CollectionFilter::Host
+        | CollectionFilter::All
+        | CollectionFilter::AreaElements
+        | CollectionFilter::OptionElements
+        | CollectionFilter::RowElements
+        | CollectionFilter::CellElements
+        | CollectionFilter::TBodyElements
+        | CollectionFilter::TableRows => unreachable!("the filter is a named one"),
         CollectionFilter::QualifiedName => qualified_name() == name().raw_identity(),
         CollectionFilter::QualifiedNameInHtmlDocument => {
             // NB: An element is in the HTML namespace exactly when it is an HTMLElement.
@@ -438,14 +492,20 @@ fn builtin_filter_matches(main_thread: &MainThread<'_>, collection: &CollectionC
     if core.flags & COLLECTION_OF_NODES == 0 && !node.is_element() {
         return false;
     }
+    let element = || {
+        node.read(main_thread)
+            .as_element()
+            .expect("a filter other than All matches elements only")
+    };
     match core.filter {
         CollectionFilter::All => true,
-        _ => element_matches(
-            collection,
-            node.read(main_thread)
-                .as_element()
-                .expect("a named filter matches elements only"),
-        ),
+        CollectionFilter::AreaElements => node.class_id() == NodeClassId::HTMLAreaElement,
+        CollectionFilter::OptionElements => node.class_id() == NodeClassId::HTMLOptionElement,
+        CollectionFilter::RowElements => node.class_id() == NodeClassId::HTMLTableRowElement,
+        CollectionFilter::CellElements => node.class_id() == NodeClassId::HTMLTableCellElement,
+        CollectionFilter::TBodyElements => units_equal_ascii(element().local_name().units(), "tbody"),
+        CollectionFilter::TableRows => unreachable!("a table's rows are found in an order of their own"),
+        _ => element_matches(collection, element()),
     }
 }
 
@@ -546,6 +606,10 @@ fn count(main_thread: &mut MainThread<'_>, collection: &CollectionCell) -> u32 {
     if core.validate(main_thread) && core.length.get() != COLLECTION_LENGTH_UNKNOWN {
         return core.length.get();
     }
+    if core.filter == CollectionFilter::TableRows {
+        remember_table_rows(main_thread, core);
+        return core.length.get();
+    }
     // NB: The nodes up to the cursor are counted already.
     let (mut length, mut node) = match core.cursor() {
         Some((cursor, index)) => (
@@ -590,7 +654,7 @@ fn item(main_thread: &mut MainThread<'_>, collection: &CollectionCell, index: u3
                         return Some(next);
                     }
                 }
-                CollectionFilter::Host => {}
+                CollectionFilter::Host | CollectionFilter::TableRows => {}
                 _ => return next_matching_a_named_filter(main_thread, collection, cursor, index),
             }
         }
@@ -643,6 +707,12 @@ fn walk_to_item(main_thread: &mut MainThread<'_>, collection: &CollectionCell, i
         return None;
     }
 
+    if core.filter == CollectionFilter::TableRows && core.list().is_none() {
+        remember_table_rows(main_thread, core);
+        if index >= core.length.get() {
+            return None;
+        }
+    }
     if let Some(list) = core.list() {
         // SAFETY: The versions are current, so the nodes of the list are alive, see the module.
         let node = unsafe { NodeRef::from_member(&list[index as usize]) }.expect("a list holds no null");
@@ -708,6 +778,20 @@ fn walk_to_item(main_thread: &mut MainThread<'_>, collection: &CollectionCell, i
     }
     core.set_cursor(node, node_index);
     Some(node)
+}
+
+/// Remembers the list of the rows of the table that is the root of `core`, whose filter is TableRows, which it does not
+/// have, in the order of the table's rows collection.
+#[inline(never)]
+fn remember_table_rows(main_thread: &MainThread<'_>, core: &CollectionCore) {
+    let mut rows = Vec::new();
+    table::for_each_row(main_thread, core.root(), |row| {
+        let member = NodeMember::null();
+        member.set(Some(row.pointer()));
+        rows.push(member);
+        ControlFlow::<()>::Continue(())
+    });
+    core.set_list(rows);
 }
 
 /// The node at `index` among the nodes `collection` represents, or none, from the list of them that it makes and
@@ -817,6 +901,190 @@ pub unsafe extern "C" fn rust_dom_collection_versions_are_current(collection: &C
     // SAFETY: Guaranteed by the caller.
     let main_thread = unsafe { main_thread() };
     collection.core().versions_are_current(&main_thread)
+}
+
+/// Where Node::RareData keeps the collections its node keeps, in bytes from its start, right after the registered
+/// observer list, which Node.cpp asserts.
+pub const RARE_DATA_CACHED_COLLECTIONS_OFFSET: usize = 24;
+
+/// A field that holds an HTMLCollection, laid out as C++'s GC::Member<DOM::HTMLCollection>.
+#[repr(transparent)]
+struct CollectionMember(Cell<u32>);
+
+super::trace::member_fields!(CollectionMember);
+
+/// A collection a node keeps, and the filter it was made with, which tells it from the others the node keeps.
+#[repr(C)]
+pub struct CachedCollection {
+    collection: CollectionMember,
+    filter: CollectionFilter,
+}
+
+/// The collections a node keeps, which it returns again whenever it is asked for one with the same filter, as attributes
+/// that return the same object each time do, in a buffer Rust allocates, laid out as Node::RareData keeps them: the
+/// entries, followed by one whose collection is null, which ends them. Each filter is the root's own, so the node keeps
+/// one collection with each. Only Rust writes the list, and C++ has Rust free the buffer as it destroys the rare data.
+/// The node keeps its collections alive, and they keep it alive in turn.
+// NB: Other engines keep a map of the collections of a node by their type in its rare data, as WebKit's NodeListsNodeData
+//     and Blink's NodeListsNodeData do, so that the nodes that have none spend no memory on them.
+#[repr(C)]
+pub struct CachedCollections {
+    entries: Cell<*mut CachedCollection>,
+}
+
+const _: () = assert!(size_of::<CachedCollections>() == 8 && align_of::<CachedCollections>() == 8);
+const _: () = assert!(size_of::<CachedCollection>() == 8);
+
+// SAFETY: Visits the collection of every entry in place, in the buffer that the node owns, which only finding a
+//         collection that the node does not keep yet reallocates, never a finalizer or sweep callback.
+unsafe impl Trace for CachedCollections {
+    #[inline(always)]
+    fn trace<'c>(&'c self, visitor: &mut libgc_api::Visitor<'c>) {
+        for entry in self.entries() {
+            // SAFETY: See above.
+            unsafe { visitor.visit_owned_member(&entry.collection) };
+        }
+    }
+}
+
+impl CachedCollections {
+    /// The entries of the list, without the one that ends them.
+    #[inline(always)]
+    fn entries(&self) -> &[CachedCollection] {
+        let entries = self.entries.get();
+        if entries.is_null() {
+            return &[];
+        }
+        let mut count = 0;
+        // SAFETY: The buffer holds the entries, followed by one whose collection is null, which only Rust writes.
+        while unsafe { (*entries.add(count)).collection.0.get() } != 0 {
+            count += 1;
+        }
+        // SAFETY: See above.
+        unsafe { ak::slice_from_raw_parts(entries, count) }
+    }
+
+    /// The collection with the filter `filter`, if the node keeps one.
+    #[inline(always)]
+    fn find(&self, filter: CollectionFilter) -> Option<NonNull<CollectionCell>> {
+        let mut entry = self.entries.get();
+        if entry.is_null() {
+            return None;
+        }
+        loop {
+            // SAFETY: The buffer holds the entries, followed by one whose collection is null.
+            let CachedCollection {
+                collection,
+                filter: entry_filter,
+            } = unsafe { &*entry };
+            let collection = collection.0.get();
+            if collection == 0 {
+                return None;
+            }
+            if *entry_filter == filter {
+                return super::trace::member_cell_address(collection).map(NonNull::cast);
+            }
+            // SAFETY: The entry is not the one that ends the buffer.
+            entry = unsafe { entry.add(1) };
+        }
+    }
+
+    /// Keeps `collection`, made with the filter `filter`, which the node keeps none with yet.
+    #[cold]
+    fn push(&self, filter: CollectionFilter, collection: NonNull<CollectionCell>) {
+        debug_assert!(self.find(filter).is_none());
+        let old_entries = self.entries();
+        let count = old_entries.len();
+        let mut entries: Vec<CachedCollection> = Vec::with_capacity(count + 2);
+        for entry in old_entries {
+            entries.push(CachedCollection {
+                collection: CollectionMember(Cell::new(entry.collection.0.get())),
+                filter: entry.filter,
+            });
+        }
+        for _ in 0..2 {
+            entries.push(CachedCollection {
+                collection: CollectionMember(Cell::new(0)),
+                filter,
+            });
+        }
+        let compressed = libgc_api::member::compress(heap_region_base(), collection.as_ptr().addr());
+        let entries = Box::into_raw(entries.into_boxed_slice()).cast::<CachedCollection>();
+        // NB: The new buffer replaces the old one before the barrier, so that the collector finds the node's
+        //     collections in the one it traces.
+        let old = self.entries.replace(entries);
+        if !old.is_null() {
+            // SAFETY: The old buffer is a boxed slice of `count` entries and the one that ends them, which nothing
+            //         reads anymore.
+            drop(unsafe { Box::from_raw(core::ptr::slice_from_raw_parts_mut(old, count + 1)) });
+        }
+        // SAFETY: The buffer holds `count + 2` entries.
+        let slot = unsafe { &(*entries.add(count)).collection };
+        write_barrier(slot.0.as_ptr(), compressed);
+        slot.0.set(compressed);
+    }
+}
+
+/// Frees the buffer of `collections`, for Node::RareData's destructor.
+///
+/// # Safety
+///
+/// Nothing may read the list after this.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rust_dom_cached_collections_destroy(collections: &CachedCollections) {
+    let count = collections.entries().len();
+    let entries = collections.entries.replace(core::ptr::null_mut());
+    if !entries.is_null() {
+        // SAFETY: The buffer is a boxed slice of `count` entries and the one that ends them.
+        drop(unsafe { Box::from_raw(core::ptr::slice_from_raw_parts_mut(entries, count + 1)) });
+    }
+}
+
+/// The collection rooted at `root` with the filter `filter`, one that the root keeps, which it makes the first time it
+/// is asked for it, with the scope that the filter has for such a collection.
+pub(crate) fn cached_collection(
+    main_thread: &mut MainThread<'_>,
+    root: NodeRef,
+    filter: CollectionFilter,
+) -> NonNull<CollectionCell> {
+    if let Some(collection) = root.rare_data().cached_collections().and_then(|list| list.find(filter)) {
+        return collection;
+    }
+    make_cached_collection(main_thread, root, filter)
+}
+
+/// The collection rooted at `root` with the filter `filter`, which `root` keeps, for the C++ code that reads one.
+///
+/// # Safety
+///
+/// The node must be live, the filter one that a collection that the node keeps can have, and the call must be made on
+/// the main thread.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rust_dom_kept_collection(
+    root: &NodeCell,
+    filter: CollectionFilter,
+) -> NonNull<CollectionCell> {
+    // SAFETY: Guaranteed by the caller.
+    let mut main_thread = unsafe { main_thread() };
+    // SAFETY: The node is live.
+    let root = unsafe { NodeRef::from_cell(root, &main_thread) };
+    cached_collection(&mut main_thread, root, filter)
+}
+
+#[cold]
+#[inline(never)]
+fn make_cached_collection(
+    main_thread: &mut MainThread<'_>,
+    root: NodeRef,
+    filter: CollectionFilter,
+) -> NonNull<CollectionCell> {
+    hooks::ensure_rare_data(main_thread, root);
+    let collection = hooks::create_collection(main_thread, root, filter.scope_of_cached_collection(), filter);
+    root.rare_data()
+        .cached_collections()
+        .expect("a node has rare data once it was ensured")
+        .push(filter, collection);
+    collection
 }
 
 /// Records that the attributes of an element whose node document is `document` changed, which the filters of the

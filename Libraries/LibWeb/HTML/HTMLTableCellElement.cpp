@@ -13,7 +13,6 @@
 #include <LibWeb/CSS/StyleValues/LengthStyleValue.h>
 #include <LibWeb/CSS/StyleValues/StyleValueList.h>
 #include <LibWeb/DOM/Document.h>
-#include <LibWeb/DOM/HTMLCollection.h>
 #include <LibWeb/HTML/HTMLTableCellElement.h>
 #include <LibWeb/HTML/HTMLTableElement.h>
 #include <LibWeb/HTML/Numbers.h>
@@ -152,13 +151,6 @@ WebIDL::UnsignedLong HTMLTableCellElement::col_span() const
     return value;
 }
 
-void HTMLTableCellElement::set_col_span(WebIDL::UnsignedLong value)
-{
-    if (value > 2147483647)
-        value = 1;
-    set_attribute_value(HTML::AttributeNames::colspan, Utf16String::number(value));
-}
-
 // This implements step 9 in the spec here:
 // https://html.spec.whatwg.org/multipage/tables.html#algorithm-for-processing-rows
 WebIDL::UnsignedLong HTMLTableCellElement::row_span() const
@@ -181,31 +173,6 @@ WebIDL::UnsignedLong HTMLTableCellElement::row_span() const
         return 65534;
 
     return *optional_value;
-}
-
-void HTMLTableCellElement::set_row_span(WebIDL::UnsignedLong value)
-{
-    if (value > 2147483647)
-        value = 1;
-    set_attribute_value(HTML::AttributeNames::rowspan, Utf16String::number(value));
-}
-
-// https://html.spec.whatwg.org/multipage/tables.html#dom-tdth-cellindex
-WebIDL::Long HTMLTableCellElement::cell_index() const
-{
-    // The cellIndex IDL attribute must, if the element has a parent tr element, return the index of the cell's
-    // element in the parent element's cells collection. If there is no such parent element, then the attribute
-    // must return −1.
-    auto const* parent = first_ancestor_of_type<HTMLTableRowElement>();
-    if (!parent)
-        return -1;
-
-    auto rows = parent->cells()->collect_matching_elements();
-    for (size_t i = 0; i < rows.size(); ++i) {
-        if (rows[i].ptr() == this)
-            return i;
-    }
-    return -1;
 }
 
 Optional<ARIA::Role> HTMLTableCellElement::default_role() const
